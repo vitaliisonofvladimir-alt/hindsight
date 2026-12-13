@@ -12,11 +12,14 @@ each one runs inside whatever transaction the caller already holds; none of them
 acquires a connection of its own.
 
 **Cursor semantics.** ``scan_memories``'s ``page_token`` is opaque to callers, and
-for Postgres it is simply a *numeric offset rendered as a decimal string* against
-the scan's fixed ``ORDER BY created_at, id``. An empty token means "start at the
-beginning", and an empty token comes back once the walk is exhausted (i.e. the
-final short page). An offset cursor is a position rather than a snapshot — exactly
-the guarantee :class:`~hindsight_api.engine.memories.base.ScanPage` documents:
+here it is a *keyset* — ``<created_at iso>|<id>`` of the last row returned — against
+the scan's fixed ``ORDER BY created_at, id``. Each page seeks past that row instead
+of counting rows from the start, so a full walk is linear rather than quadratic, and
+a row deleted behind the cursor no longer shifts the next page onto a row it skips.
+An empty token means "start at the beginning", and an empty token comes back once
+the walk is exhausted (i.e. the final short page). A keyset cursor is still a
+position rather than a snapshot — exactly the guarantee
+:class:`~hindsight_api.engine.memories.base.ScanPage` documents:
 rows written or deleted mid-walk can shift later pages, so a scan is
 eventually-complete browsing rather than a consistent iterator. ``skip`` is applied
 *on top of* the decoded cursor, so a caller that pages with both should pass
@@ -29,7 +32,7 @@ import json
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ...search.tags import (
@@ -52,8 +55,8 @@ _MEMORY_COLUMNS = """
     created_at, updated_at, source_memory_ids, consolidated_at, observation_scopes
 """
 
-# The scan's order. Fixed (created_at, id) like the export loader's, because an
-# offset cursor is only meaningful against a total order.
+# The scan's order. Fixed (created_at, id) like the export loader's, because a
+# keyset cursor is only meaningful against a total order.
 _SCAN_ORDER = "ORDER BY created_at, id"
 
 
@@ -133,15 +136,27 @@ def _stored_from_row(row: Any) -> StoredMemory:
     )
 
 
-def _decode_page_token(page_token: str) -> int:
-    """Decode the offset cursor. Empty, malformed or negative all mean "start"."""
+@dataclass(frozen=True)
+class _ScanCursor:
+    """The last row a scan page returned: where the next page starts after."""
+
+    created_at: datetime
+    unit_id: uuid.UUID
+
+
+def _encode_page_token(created_at: datetime, unit_id: uuid.UUID | str) -> str:
+    return f"{created_at.isoformat()}|{unit_id}"
+
+
+def _decode_page_token(page_token: str) -> _ScanCursor | None:
+    """Decode the keyset cursor. Empty or malformed both mean "start"."""
     if not page_token:
-        return 0
+        return None
     try:
-        offset = int(page_token)
-    except (TypeError, ValueError):
-        return 0
-    return offset if offset > 0 else 0
+        created_at, unit_id = page_token.split("|", 1)
+        return _ScanCursor(created_at=datetime.fromisoformat(created_at), unit_id=uuid.UUID(unit_id))
+    except ValueError:
+        return None
 
 
 async def get_memories(
@@ -211,7 +226,7 @@ async def scan_memories(
 ) -> ScanPage:
     """Page through stored memories. A full walk — for browsing and export only.
 
-    See the module docstring for the ``page_token`` (offset) cursor semantics.
+    See the module docstring for the ``page_token`` (keyset) cursor semantics.
     """
     if limit is None or limit <= 0:
         return ScanPage()
@@ -248,7 +263,15 @@ async def scan_memories(
     group_params = built.params
     params.extend(group_params)
 
-    offset = _decode_page_token(page_token) + max(int(skip or 0), 0)
+    # Seek past the last row returned. Spelled out rather than as a row comparison
+    # `(created_at, id) > (...)` because Oracle runs this same statement and has none.
+    cursor = _decode_page_token(page_token)
+    if cursor is not None:
+        params.extend([cursor.created_at, cursor.unit_id])
+        at, uid = len(params) - 1, len(params)
+        where.append(f"(created_at > ${at} OR (created_at = ${at} AND id > ${uid}))")
+
+    offset = max(int(skip or 0), 0)
     params.append(limit)
     limit_idx = len(params)
     params.append(offset)
@@ -274,7 +297,7 @@ async def scan_memories(
             memory.semantic_edges = edges.get(memory.unit_id, [])
 
     # A short page means the walk is exhausted, so the cursor goes empty.
-    next_token = str(offset + len(rows)) if len(rows) == limit else ""
+    next_token = _encode_page_token(rows[-1]["created_at"], rows[-1]["id"]) if len(rows) == limit else ""
     return ScanPage(memories=memories, next_page_token=next_token)
 
 
@@ -490,16 +513,47 @@ async def mark_consolidated(
         return
     column = "consolidation_failed_at" if failed else "consolidated_at"
     guard = "" if when is not None else " AND fact_type IN ('experience', 'world')"
+    # A fact that consolidates (or is requeued) starts its outage count over.
+    reset = "" if failed else ", consolidation_outage_failures = NULL, consolidation_outage_at = NULL"
     await conn.execute(
         f"""
         UPDATE {fq_table("memory_units")}
-        SET {column} = $1
+        SET {column} = $1{reset}
         WHERE bank_id = $2 AND id = ANY($3::uuid[]){guard}
         """,
         when,
         bank_id,
         ids,
     )
+
+
+async def record_consolidation_outage(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+) -> int:
+    """Count a consolidation run a provider outage stopped on this memory; return the total.
+
+    Counted at most once per ``min_interval``: a run inside it returns the count unchanged.
+    Bookkeeping like ``mark_consolidated``: ``updated_at`` stays put.
+    """
+    count = await conn.fetchval(
+        f"""
+        UPDATE {fq_table("memory_units")}
+        SET consolidation_outage_failures = CASE
+                WHEN consolidation_outage_at IS NULL OR consolidation_outage_at <= $3
+                THEN COALESCE(consolidation_outage_failures, 0) + 1
+                ELSE COALESCE(consolidation_outage_failures, 0) END,
+            consolidation_outage_at = CASE
+                WHEN consolidation_outage_at IS NULL OR consolidation_outage_at <= $3
+                THEN CAST($4 AS TIMESTAMP WITH TIME ZONE) ELSE consolidation_outage_at END
+        WHERE bank_id = $1 AND id = $2
+        RETURNING consolidation_outage_failures
+        """,
+        bank_id,
+        _as_uuids([unit_id])[0],
+        now - min_interval,
+        now,
+    )
+    return int(count or 0)
 
 
 async def any_memory_updated_since(
@@ -626,7 +680,17 @@ async def newest_memory_updated_at(
     commits it is still newer than the watermark the refresh persists and the next
     staleness check catches it.
     """
-    scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups)
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
+    scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups, is_oracle=is_oracle)
+    if is_oracle:
+        # Oracle's DESC index key is SYS_EXTRACT_UTC(updated_at), so MAX(timestamp
+        # with time zone) cannot use it while preserving the original zone. The hint
+        # stops a peeked bind from settling on IDX_MU_BANK_ID plus a sort (#6771).
+        return await conn.fetchval(
+            f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM {fq_table('memory_units')} m "
+            f"WHERE {scope.sql} ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY",
+            *scope.params,
+        )
     return await conn.fetchval(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE {scope.sql}",
         *scope.params,
@@ -647,10 +711,12 @@ async def memories_updated_between(
     tag_groups: list | None = None,
 ) -> list[StoredMemory]:
     """The memories :func:`newest_memory_updated_at` takes the max over, oldest first, at most ``limit``."""
-    scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups)
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
+    scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups, is_oracle=is_oracle)
+    order_col = "SYS_EXTRACT_UTC(updated_at)" if is_oracle else "updated_at"
     rows = await conn.fetch(
         f"SELECT {_MEMORY_COLUMNS} FROM {fq_table('memory_units')} WHERE {scope.sql} "
-        f"ORDER BY updated_at, id LIMIT ${len(scope.params) + 1}",
+        f"ORDER BY {order_col}, id LIMIT ${len(scope.params) + 1}",
         *scope.params,
         limit,
     )
@@ -665,13 +731,27 @@ def _refresh_scope_where(
     tags: list[str] | None,
     tags_match: TagsMatch,
     tag_groups: list | None,
+    *,
+    is_oracle: bool = False,
 ) -> _ScopeWhere:
     """A refresh's scope within ``(since, until]`` as a WHERE clause and its params."""
-    params: list[Any] = [bank_id, until]
-    where = ["bank_id = $1", "updated_at <= $2"]
+    until_bound = until if (not is_oracle or until.tzinfo is not None) else until.replace(tzinfo=timezone.utc)
+    params: list[Any] = [bank_id, until_bound]
+    if is_oracle:
+        where = [
+            "bank_id = $1",
+            "SYS_EXTRACT_UTC(updated_at) <= SYS_EXTRACT_UTC(CAST($2 AS TIMESTAMP WITH TIME ZONE))",
+        ]
+    else:
+        where = ["bank_id = $1", "updated_at <= $2"]
     if since is not None:
-        params.append(since)
-        where.append(f"updated_at > ${len(params)}")
+        since_bound = since if (not is_oracle or since.tzinfo is not None) else since.replace(tzinfo=timezone.utc)
+        params.append(since_bound)
+        idx = len(params)
+        if is_oracle:
+            where.append(f"SYS_EXTRACT_UTC(updated_at) > SYS_EXTRACT_UTC(CAST(${idx} AS TIMESTAMP WITH TIME ZONE))")
+        else:
+            where.append(f"updated_at > ${idx}")
 
     built = build_tags_where_clause(tags, param_offset=len(params) + 1, match=tags_match)
     if built.sql:
@@ -705,6 +785,14 @@ async def latest_memory_write_at(
     what lets the staleness surfaces skip the scoped scan entirely on a bank whose
     writes have not moved since.
     """
+    if getattr(conn, "backend_type", None) == "oracle":
+        # Selecting the row, rather than MAX(timestamp with time zone), lets Oracle
+        # walk its SYS_EXTRACT_UTC-based index and still return the original timestamp.
+        return await conn.fetchval(
+            f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM {fq_table('memory_units')} m "
+            "WHERE bank_id = $1 ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY",
+            bank_id,
+        )
     return await conn.fetchval(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE bank_id = $1",
         bank_id,

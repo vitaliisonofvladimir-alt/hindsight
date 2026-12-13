@@ -73,7 +73,7 @@
     {
       "id": "pydantic-ai",
       "name": "Pydantic AI",
-      "description": "Integrate Hindsight memory into Pydantic AI agents with a simple dependency injection pattern.",
+      "description": "Give Pydantic AI agents long-term memory with one capability: retain, recall and reflect tools, plus relevant memories recalled into every run.",
       "type": "official",
       "by": "hindsight",
       "category": "framework",
@@ -561,6 +561,16 @@
       "icon": "/img/icons/openbot.png"
     },
     {
+      "id": "openmausbot",
+      "name": "OpenMausBot",
+      "description": "Give your OpenMausBot Bots persistent long-term memory shared across the team — each Bot keeps its own Hindsight bank plus a shared one, carries state between routine runs, and reads the banks your other AI tools write to.",
+      "type": "official",
+      "by": "hindsight",
+      "category": "mcp",
+      "link": "/sdks/integrations/openmausbot",
+      "icon": "/img/icons/openmausbot.png"
+    },
+    {
       "id": "hindclaw",
       "name": "HindClaw",
       "description": "Production memory infrastructure for AI agents \u2014 server-side access control via Hindsight extensions, Terraform provider for users/groups/banks/permissions, and an OpenClaw plugin with auto-managed embed.",
@@ -729,6 +739,16 @@
       "category": "tool",
       "link": "https://github.com/paabL/hindsight-desktop",
       "icon": "/img/icons/hindsight-desktop.png"
+    },
+    {
+      "id": "cimind",
+      "name": "CiMind",
+      "description": "Memory firewall for assistive-care agents. An operation validator extension that quarantines unverified speech, fences it out of recall and reflect, and ships a healthcare bank template.",
+      "type": "community",
+      "by": "TinkeringDao",
+      "category": "framework",
+      "link": "https://github.com/TinkeringDao/CiMind",
+      "icon": "/img/icons/cimind.png"
     }
   ]
 }

@@ -6,26 +6,28 @@ order is final: recall applies none of the recency, temporal or proof-count boos
 applies to a cross-encoder's scores.
 
 It replaces the deprecated ``typesafe`` reranker provider (``HINDSIGHT_API_RERANKER_PROVIDER``):
-configure the shared ``HINDSIGHT_API_DECISION_MODEL_*`` settings instead. This one is read by
-``HindsightConfig.decision_model_config("recall")`` and talks to the endpoint through the
-shared :class:`~hindsight_api.engine.decision_model.DecisionModel` client.
+configure the shared ``HINDSIGHT_API_DECISION_MODEL_*`` settings instead. It is handed the
+shared :class:`~hindsight_api.engine.decision_model.DecisionModel` client that
+``decision_engine("recall")`` returns. The deprecated provider itself runs here too, on an
+engine built from its own settings: :class:`ListwiseDecisionReranker`.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 from dataclasses import dataclass
 
 import numpy as np
 
-from ...config import DecisionModelConfig
 from ..cross_encoder import CrossEncoderModel
-from ..decision_model import DecisionAsset, DecisionModel, DecisionQuestion
+from ..decision_model import DecisionModel, DecisionQuestion
 from ..decision_rerank_interface import ALIKE_FROM
 
+logger = logging.getLogger(__name__)
+
 PROVIDER_NAME = "decision_model"
-PICK_INSTRUCTIONS = "Which of these would help most to show someone answering the question?"
 
 # What every candidate in this rerank shares — the current date and the bank's own
 # framing, which recall would otherwise paste onto each one. The decision model gets it in
@@ -87,52 +89,15 @@ class DecisionModelReranker(CrossEncoderModel):
     traces_calls = False
 
     def __init__(self, client: DecisionModel):
+        # The shared engine (decision_model.decision_engine("recall")), injected.
         self._client = client
-
-    @classmethod
-    def from_config(cls, config: DecisionModelConfig) -> DecisionModelReranker:
-        return cls(DecisionModel.from_config(config))
 
     @property
     def provider_name(self) -> str:
         return PROVIDER_NAME
 
-    @property
-    def takes_images(self) -> bool:
-        return self._client.takes_images
-
     async def initialize(self) -> None:
         pass
-
-    async def nouls(
-        self, query: str, docs: list[str], assets: dict[str, DecisionAsset] | None = None
-    ) -> list[float | None]:
-        """The model's answer per doc (None where none came back): whether showing it would help, the
-        question recall ranks its pool by. Knowledge-bank search's entry: it fuses these with its own order.
-
-        ``assets`` are the images some docs look at: a doc holding an asset's key is judged with that
-        image in front of the model (a page, a photo)."""
-        return await self._judge(query, docs, assets, scope="decision_knowledge_rerank")
-
-    async def pick(self, query: str, docs: list[str], assets: dict[str, DecisionAsset] | None = None) -> list[float]:
-        """One Choice over ``docs``, a short head already ranked: which would help most. Its probability
-        per doc. A Noul per candidate keeps the whole pool in order; a Choice compares the few at the top,
-        which judging each alone cannot (recall@1 0.94 against 0.87, the class note). Knowledge search asks
-        it over its best few hits after the Noul ranking: ViDoRe V3 nDCG@10 +1.0 to +1.7 on markdown, +1.5
-        on PDF hr (Jev 1.14, top 5)."""
-        rerank = self._client.rerank_interface()
-        # Each doc gets an even share of half a request: the state and the question take the rest.
-        share = rerank.max_request_tokens // (2 * max(1, len(docs)))
-        criteria: dict[str, str | None] = {f"item{n + 1}": rerank.capped(doc, share) for n, doc in enumerate(docs)}
-        question = DecisionQuestion(type="choice", instructions=PICK_INSTRUCTIONS, criteria=criteria)
-        used = {k: v for k, v in (assets or {}).items() if any(k in doc for doc in docs)}
-        response = await self._client.ask(
-            rerank.state(query), {"pick": question}, scope="decision_knowledge_pick", assets=used or None
-        )
-        answer = response.answers.get("pick")
-        # No answer back: every doc even, so the caller keeps its own order.
-        probabilities = answer.probabilities if answer is not None else {}
-        return [probabilities.get(f"item{n + 1}", 0.0) for n in range(len(docs))]
 
     async def _rerank(
         self,
@@ -146,7 +111,7 @@ class DecisionModelReranker(CrossEncoderModel):
         options = rerank_options.get()
         subset = [docs[index] for index in indices]
         state = rerank.state(query, rerank_shared_context.get())
-        nouls = await self._judge(query, subset, None, "decision_recall_rerank")
+        nouls = await self._judge(query, subset)
         # Stable on the caller's input order, so equal answers keep their RRF order.
         ranked = rerank.pruned(nouls) if options.prune else rerank.scores(nouls)
         if options.dedup:
@@ -163,9 +128,7 @@ class DecisionModelReranker(CrossEncoderModel):
         for slot, score in enumerate(ranked):
             scores[indices[slot]] = score
 
-    async def _judge(
-        self, query: str, docs: list[str], assets: dict[str, DecisionAsset] | None, scope: str
-    ) -> list[float | None]:
+    async def _judge(self, query: str, docs: list[str]) -> list[float | None]:
         """One Noul per doc, in one batch of requests: whether showing it would help answer ``query``."""
         rerank = self._client.rerank_interface()
         asked = rerank.questions(docs)
@@ -173,7 +136,7 @@ class DecisionModelReranker(CrossEncoderModel):
         # Every memory is capped (see DecisionRerank.questions), so no single question can
         # outgrow the window: a failed request now raises instead of ranking its candidates last.
         answers = await self._client.ask_all(
-            rerank.state(query, rerank_shared_context.get()), questions, scope=scope, assets=assets
+            rerank.state(query, rerank_shared_context.get()), questions, scope="decision_recall_rerank"
         )
         return [answers[question.key].noul if question.key in answers else None for question in asked]
 
@@ -209,4 +172,57 @@ class DecisionModelReranker(CrossEncoderModel):
             by_query.setdefault(query, []).append(index)
         scores = [0.0] * len(pairs)
         await asyncio.gather(*(self._rerank(query, docs, indices, scores) for query, indices in by_query.items()))
+        return scores
+
+
+class ListwiseDecisionReranker(CrossEncoderModel):
+    """The deprecated ``typesafe`` reranker provider (``HINDSIGHT_API_RERANKER_PROVIDER=typesafe``),
+    on the decision engine: each query's pool ranked by one listwise Choice
+    (:meth:`DecisionModel.rank`), and with ``prune`` cut where relevance ends.
+
+    The scores are positions, not confidences, and a
+    candidate past the cut scores exactly 0.0, which is how :attr:`prunes_candidates` tells
+    recall to leave it out.
+    """
+
+    # Its decision-model requests are traced one by one; a rerank row would count them twice.
+    traces_calls = False
+
+    def __init__(self, client: DecisionModel, *, prune: bool = False):
+        self._client = client
+        self.prunes_candidates = prune
+
+    @property
+    def provider_name(self) -> str:
+        return "typesafe"
+
+    @property
+    def model(self) -> str:
+        return self._client.model
+
+    @property
+    def timeout(self) -> float:
+        return self._client.timeout
+
+    async def initialize(self) -> None:
+        logger.info(
+            f"Reranker: initializing TypeSafe provider at {self._client.base_url} with model {self.model} "
+            f"(prune_candidates={self.prunes_candidates})"
+        )
+
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        # A Choice ranks against one question, so each query's candidates are their own pool.
+        by_query: dict[str, list[int]] = {}
+        for index, (query, _) in enumerate(pairs):
+            by_query.setdefault(query, []).append(index)
+        ranked = await asyncio.gather(
+            *(
+                self._client.rank(query, [pairs[index][1] for index in indices], prune=self.prunes_candidates)
+                for query, indices in by_query.items()
+            )
+        )
+        scores = [0.0] * len(pairs)
+        for indices, pool in zip(by_query.values(), ranked):
+            for index, score in zip(indices, pool):
+                scores[index] = score
         return scores

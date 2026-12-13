@@ -10,6 +10,8 @@ import json
 import types
 from unittest.mock import AsyncMock, patch
 
+import httpx
+import openai
 import pytest
 from pydantic import BaseModel
 
@@ -99,7 +101,7 @@ def test_native_call_to_an_undeclared_function_is_a_violation() -> None:
     fmt = schema_format(response_schema(TOOLS, LLM_TOOL_CHOICE_REQUIRED))
     reply = native_call_reply(fmt, [{"function": {"name": "browser.open", "arguments": {}}}])
     calls = calls_from_reply(reply, TOOLS, LLM_TOOL_CHOICE_REQUIRED)
-    assert reply_violation(reply, calls, TOOLS) == "`browser.open` is not one of the declared functions"
+    assert reply_violation(reply, calls, TOOLS).startswith("`browser.open` can't be called on this turn; call one of ")
 
 
 def test_only_tool_turns_take_a_native_call() -> None:
@@ -156,3 +158,50 @@ async def test_ollama_native_tool_turn_reads_a_native_call() -> None:
         )
         await llm.cleanup()
     assert result.content == {"call": {"name": "search_mental_models", "arguments": ARGS}}
+
+
+def _groq_tool_use_failed() -> openai.BadRequestError:
+    """Groq's 400 when gpt-oss makes a native call on a turn that declared no tools (#6832).
+
+    ``body`` is what the openai SDK passes on: the response's ``"error"`` object, unwrapped.
+    Captured from a direct call to Groq.
+    """
+    body = {
+        "message": "Tool choice is none, but model called a tool",
+        "type": "invalid_request_error",
+        "code": "tool_use_failed",
+        "failed_generation": json.dumps({"name": "search_mental_models", "arguments": ARGS}),
+    }
+    response = httpx.Response(400, request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"))
+    return openai.BadRequestError(body["message"], response=response, body=body)
+
+
+@pytest.mark.asyncio
+async def test_groq_tool_use_failed_reads_the_rejected_call() -> None:
+    """Groq rejects the reply server-side, so the call is read from the error, not retried."""
+    llm = OpenAICompatibleLLM(provider="groq", api_key="gsk-test", base_url="", model="openai/gpt-oss-20b")
+    with patch.object(llm._client.chat.completions, "create", new_callable=AsyncMock) as create:
+        create.side_effect = _groq_tool_use_failed()
+        result = await llm.call(
+            messages=[{"role": "user", "content": "q"}],
+            response_format=schema_format(response_schema(TOOLS, FORCED)),
+            skip_validation=True,
+            max_retries=2,
+        )
+    assert result.content == {"call": {"name": "search_mental_models", "arguments": ARGS}}
+    assert _read_as_call(json.dumps(result.content)) == {"name": "search_mental_models", "arguments": ARGS}
+    assert create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_groq_tool_use_failed_outside_a_tool_turn_still_fails() -> None:
+    llm = OpenAICompatibleLLM(provider="groq", api_key="gsk-test", base_url="", model="openai/gpt-oss-20b")
+    with patch.object(llm._client.chat.completions, "create", new_callable=AsyncMock) as create:
+        create.side_effect = _groq_tool_use_failed()
+        with pytest.raises(openai.BadRequestError):
+            await llm.call(
+                messages=[{"role": "user", "content": "q"}],
+                response_format=_Facts,
+                skip_validation=True,
+                max_retries=0,
+            )

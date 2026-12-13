@@ -8,6 +8,7 @@ import { LinkedKnowledgeBanksPicker } from "@/components/linked-knowledge-banks"
 import { client, type BankAliasEntry } from "@/lib/api";
 import { PreviewPromptButton } from "@/components/prompt-preview-dialog";
 import { TagFilterInput } from "@/components/tag-filter-input";
+import { DirectivesRows } from "@/components/directives-rows";
 import type {
   ConsolidationStrategiesPreview,
   StrategyRulePreview,
@@ -85,7 +86,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
-import { AlertCircle, Plus, Trash2, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
+import { AlertCircle, Plus, Trash2, ChevronLeft, ChevronRight } from "lucide-react";
 import { IdChip } from "@/components/ui/facet-chip";
 import { Spinner } from "@/components/ui/spinner";
 import { Card } from "@/components/ui/card";
@@ -116,6 +117,9 @@ type StrategiesEdits = {
 
 type MCPEdits = {
   mcp_enabled_tools: string[] | null;
+  // Read from the overrides, like default_timezone: saving the section must not
+  // copy an inherited (server or tenant) value onto the bank as its own.
+  mcp_server_instructions: string | null;
   // The IANA zone a time with no UTC offset is read in. null = inherit the
   // server default; read from the overrides so saving the tool list never
   // pins the bank to whatever zone the server happens to resolve today.
@@ -254,6 +258,7 @@ function getMcpToolGroups(t: (key: string) => string): McpToolGroup[] {
       label: t("mcpGroupMentalModels"),
       tools: [
         "list_mental_models",
+        "search_mental_models",
         "get_mental_model",
         "create_mental_model",
         "update_mental_model",
@@ -312,6 +317,7 @@ const MCP_ALL_TOOLS: string[] = [
   "delete_bank",
   "clear_memories",
   "list_mental_models",
+  "search_mental_models",
   "get_mental_model",
   "create_mental_model",
   "update_mental_model",
@@ -341,6 +347,8 @@ const MCP_ALL_TOOLS: string[] = [
   "delete_page_node",
 ];
 const ALL_TOOLS: string[] = MCP_ALL_TOOLS;
+// Mirrors MCP_SERVER_INSTRUCTIONS_MAX_CHARS in the API, which rejects anything longer.
+const MCP_SERVER_INSTRUCTIONS_MAX_CHARS = 4000;
 
 // Old MCP tool names a stored allow-list may still hold; the server maps them to
 // the new names, so show them checked under the new name. Remove in 2.x.
@@ -390,6 +398,7 @@ function strategiesSlice(config: Record<string, any>): StrategiesEdits {
 function mcpSlice(config: Record<string, any>, overrides: Record<string, any>): MCPEdits {
   return {
     mcp_enabled_tools: normalizeMcpTools(config.mcp_enabled_tools),
+    mcp_server_instructions: overrides.mcp_server_instructions ?? null,
     default_timezone: overrides.default_timezone ?? null,
   };
 }
@@ -735,10 +744,13 @@ export function BankConfigView() {
       setBaseConfig((prev) => ({
         ...prev,
         mcp_enabled_tools: mcpEdits.mcp_enabled_tools,
+        mcp_server_instructions: response.config?.mcp_server_instructions,
         default_timezone: response.config?.default_timezone,
       }));
       setBaseOverrides((prev) => {
         const next = { ...prev };
+        if (mcpEdits.mcp_server_instructions === null) delete next.mcp_server_instructions;
+        else next.mcp_server_instructions = mcpEdits.mcp_server_instructions;
         if (mcpEdits.default_timezone === null) delete next.default_timezone;
         else next.default_timezone = mcpEdits.default_timezone;
         return next;
@@ -1252,6 +1264,7 @@ export function BankConfigView() {
             value={reflectEdits.disposition_empathy}
             onChange={(v) => setReflectEdits((prev) => ({ ...prev, disposition_empathy: v }))}
           />
+          {bankId && <DirectivesRows bankId={bankId} />}
         </ConfigSection>
 
         {/* Mental Models & Pages Section */}
@@ -1397,6 +1410,19 @@ export function BankConfigView() {
               onChange={(tools) => setMcpEdits((prev) => ({ ...prev, mcp_enabled_tools: tools }))}
             />
           )}
+          <TextareaRow
+            label={t("mcpServerInstructionsLabel")}
+            description={t("mcpServerInstructionsDescription")}
+            value={mcpEdits.mcp_server_instructions ?? ""}
+            onChange={(v) =>
+              setMcpEdits((prev) => ({ ...prev, mcp_server_instructions: v || null }))
+            }
+            placeholder={
+              baseConfig.mcp_server_instructions ?? t("mcpServerInstructionsPlaceholder")
+            }
+            rows={4}
+            maxLength={MCP_SERVER_INSTRUCTIONS_MAX_CHARS}
+          />
         </ConfigSection>
 
         {/* Knowledge Banks Section — the knowledge banks reflect reads, and how it searches them.
@@ -2380,6 +2406,7 @@ function TextareaRow({
   onChange,
   placeholder,
   rows,
+  maxLength,
   action,
 }: {
   label: string;
@@ -2388,6 +2415,7 @@ function TextareaRow({
   onChange: (v: string) => void;
   placeholder?: string;
   rows?: number;
+  maxLength?: number;
   /** Rendered opposite the label — used by the mission fields for "Preview prompt". */
   action?: React.ReactNode;
 }) {
@@ -2406,6 +2434,7 @@ function TextareaRow({
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           rows={rows ?? 3}
+          maxLength={maxLength}
           className="font-mono text-sm"
         />
       </div>

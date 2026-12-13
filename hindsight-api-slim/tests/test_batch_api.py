@@ -291,6 +291,27 @@ async def test_batch_api_usage_keeps_cached_and_reasoning_tokens(mock_llm_config
     assert extraction.usage == usage
 
 
+def test_batch_result_from_chat_completion_reads_typed_content_blocks_as_text():
+    """A batch line whose content is Mistral-style typed blocks reads as its text blocks (#6758)."""
+    result = batch_result_from_chat_completion(
+        "chunk_0",
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                            {"type": "text", "text": '{"facts": []}'},
+                        ]
+                    }
+                }
+            ]
+        },
+    )
+
+    assert result.content == '{"facts": []}'
+
+
 def test_batch_result_from_chat_completion_reads_usage_like_a_live_call():
     """An OpenAI batch output line's usage is read like a live call's: cached prompt
     and reasoning tokens survive, and folded reasoning is split out of output (#5487)."""
@@ -1037,3 +1058,40 @@ async def test_batch_api_rejects_duplicate_and_unexpected_custom_ids(
         "chunk_0: provider returned 2 results for this request",
         "chunk_99: provider returned a result for a request that was never sent",
     ]
+
+
+async def test_batch_api_labels_a_cut_chunk_with_its_place_in_the_document(mock_llm_config, hindsight_config):
+    """A chunk already cut from a longer document keeps its place in the prompt, not "1/1" (#7305)."""
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id="batch_label", status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
+        return_value=_status("batch_label", total=2, completed=2)
+    )
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            BatchResult(custom_id=f"chunk_{i}", content=json.dumps({"facts": []}), usage=_usage()) for i in range(2)
+        ]
+    )
+    event_date = datetime(2024, 1, 15, tzinfo=timezone.utc)
+    contents = [
+        RetainContent(
+            content="Step 9: test the level.", event_date=event_date, document_chunk_index=2, document_chunk_count=5
+        ),
+        RetainContent(content="Alice moved to Rome.", event_date=event_date),
+    ]
+
+    await extract_facts_from_contents_batch_api(
+        contents=contents,
+        llm_config=mock_llm_config,
+        config=hindsight_config,
+        pool=None,
+        operation_id=None,
+        schema=None,
+    )
+
+    requests = mock_llm_config._provider_impl.submit_batch.call_args.args[0]
+    user_messages = [r.body["messages"][-1]["content"] for r in requests]
+    assert "Chunk: 3/5" in user_messages[0]
+    assert "Chunk: 1/1" in user_messages[1]

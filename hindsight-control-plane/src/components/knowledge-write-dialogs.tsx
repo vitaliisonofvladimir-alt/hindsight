@@ -12,9 +12,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  FileText,
   Upload,
   X,
+  Type,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -31,6 +31,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 /** File types the API splits into passages; the picker offers these first. */
 const ACCEPTED_FILE_TYPES =
@@ -166,8 +167,9 @@ export function KnowledgeAddDocumentDialog({
           }
         );
         for (const f of batch) update(f.key, { state: "done", progress: 1 });
-        unchanged += result.unchanged_document_ids.length;
-        ok += batch.length - result.unchanged_document_ids.length;
+        const unchangedCount = result.unchanged_document_ids?.length ?? 0;
+        unchanged += unchangedCount;
+        ok += batch.length - unchangedCount;
       } catch (e) {
         const reason = (e as Error).message;
         for (const f of batch) update(f.key, { state: "failed", error: reason });
@@ -197,7 +199,7 @@ export function KnowledgeAddDocumentDialog({
         ...(documentId.trim() ? { document_id: documentId.trim() } : {}),
         tags: parseTags(tags),
       });
-      if (result.unchanged_document_ids.length > 0) toast.info(t("writtenUnchanged"));
+      if (result.unchanged_document_ids?.length) toast.info(t("writtenUnchanged"));
       else toast.success(t("written"));
       onOpenChange(false);
       onWritten();
@@ -223,7 +225,7 @@ export function KnowledgeAddDocumentDialog({
           <Tabs value={tab} onValueChange={(v) => setTab(v as AddDocumentTab)}>
             <TabsList className="grid w-full grid-cols-2">
               <TabsTrigger value="text" className="flex items-center gap-2">
-                <FileText className="h-4 w-4" />
+                <Type className="h-4 w-4" />
                 {tAdd("tabText")}
               </TabsTrigger>
               <TabsTrigger value="upload" className="flex items-center gap-2">
@@ -393,7 +395,7 @@ export function KnowledgeAddDocumentDialog({
                               ) : (
                                 <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
                               )}
-                              <FileText
+                              <FEATURE_ICONS.documents
                                 className={`h-4 w-4 shrink-0 ${
                                   tagCount > 0 || f.documentId
                                     ? "text-primary"
@@ -515,7 +517,12 @@ export function KnowledgeAddDocumentDialog({
             </Button>
           ) : (
             <Button onClick={uploadAll} disabled={busy || pending.length === 0}>
-              {busy ? tAdd("uploading") : tAdd("uploadFiles", { count: pending.length })}
+              {busy
+                ? tAdd("uploading")
+                : // "Upload 0 Files" read oddly before any file is picked.
+                  pending.length === 0
+                  ? tAdd("tabUploadFiles")
+                  : tAdd("uploadFiles", { count: pending.length })}
             </Button>
           )}
         </DialogFooter>

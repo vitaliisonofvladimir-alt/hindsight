@@ -2,10 +2,11 @@
 
 // A knowledge bank's settings, laid out like the memory bank's Bank Configuration and
 // built from its pieces: the title with an Actions menu, then the same underline tabs.
-// General is the bank's stats, its ingest operations (the memory banks' operations list:
-// knowledge ingests are async operations of the same bank id) and its identity;
+// General is the bank's stats, its ingest operations (the memory banks' operations list, fed
+// from the knowledge-bank API's own operations endpoints) and its identity;
 // Configuration is this bank's own ingest settings.
 
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 import * as React from "react";
 import { useTranslations } from "next-intl";
 import { MoreVertical, RotateCcw, Trash2 } from "lucide-react";
@@ -133,8 +134,8 @@ export function KnowledgeBankSettings({
         value={tab}
         onChange={onTabChange}
         tabs={[
-          { id: "general", label: t("tabGeneral") },
-          { id: "configuration", label: t("tabConfiguration") },
+          { id: "general", label: t("tabGeneral"), icon: FEATURE_ICONS.general },
+          { id: "configuration", label: t("tabConfiguration"), icon: FEATURE_ICONS.configuration },
         ]}
       />
 
@@ -143,7 +144,7 @@ export function KnowledgeBankSettings({
           <p className="text-sm text-muted-foreground mb-4">{t("generalIntro")}</p>
           <div className="space-y-6">
             <KnowledgeBankStats bank={bank} />
-            <BankOperationsView bankId={bank.bank_id} hideTypeFilter />
+            <BankOperationsView bankId={bank.bank_id} knowledgeBank hideTypeFilter />
             <ConfigSection
               title={t("aboutTitle")}
               description={t("aboutDescription")}

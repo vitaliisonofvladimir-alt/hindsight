@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
+import io
 import itertools
 import json
 import logging
-import math
+import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -26,24 +29,25 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypeVar, cast
 
 import aiohttp
 
-from ..config import get_config
+from ..config import DEFAULT_KB_RERANKER_LOW_TOKENS, get_config
 from ..engine import bank_aliases
 from ..engine.aiohttp_session import UpstreamHTTPError
+from ..engine.cross_encoder import CohereCompatibleRerankClient, reranker_retry_policy
 from ..engine.db_utils import acquire_with_retry
-from ..engine.decision_model import DecisionAsset, DecisionRefusedError, jev_accepts
+from ..engine.decision_model import JEV_IMAGE_SIDE, jev_accepts
 from ..engine.operation_metadata import KnowledgeIngestChildMetadata, KnowledgeIngestParentMetadata
+from ..engine.remote_retry import acall_with_retry
 from ..engine.response_models import KnowledgeDocumentHit
 from ..engine.retain import bank_utils
 from ..engine.retain import timing as _timing
 from ..engine.schema import fq_table
-from ..engine.search.decision_reranker import DecisionModelReranker
 from ..engine.search.tag_resolution import MAX_VOCABULARY, TagResolutionError, needs_resolution, resolve_tag_groups
 from ..engine.storage import bank_storage_prefix, key_segment
-from ..engine.token_encoding import count_tokens
+from ..engine.token_encoding import count_tokens, truncate_to_tokens
 from ..extensions.operation_validator import (
     BankListScope,
     CreateKnowledgeBankContext,
@@ -70,6 +74,7 @@ from .store import (
     BankStats,
     DocumentPage,
     DocumentStatus,
+    KnowledgeBankNotFound,
     KnowledgeDocument,
     KnowledgePassage,
     KnowledgeStore,
@@ -79,6 +84,7 @@ from .store import (
     SearchFilters,
     SearchHit,
     StatusUpdate,
+    StoreSearchResult,
     StoreSearchTrace,
     TagPage,
     TimeBucket,
@@ -139,31 +145,46 @@ class KnowledgeBankError(Exception):
         self.status_code = status_code
 
 
-#: The decision model's order is fused with the search's (reciprocal rank fusion), not trusted outright: a
-#: yes/no judgement per hit promotes deep hits it wrongly says yes to. Over the best 100, own language, Jev
-#: 1.14 + EmbeddingGemma 2: ViDoRe V3 PDF 65.40 (model's order) -> 66.80 fused at k=60 (search alone 59.42),
-#: ATM-Bench recall@10 89.55 -> 89.34 (85.27). The model's rank then counts twice the search's, at k=30:
-#: PDF hr + computer_science 76.02 -> 76.99, markdown (4 subsets, hits judged with their context) 66.42 ->
-#: 67.04 over k=60 with equal weights. Scoring by the model's probability instead won on markdown (67.55) and
-#: lost on PDF, where a page is judged from its image.
-RERANK_FUSION_K = 30
-RERANK_MODEL_WEIGHT = 2.0
-
+#: The rerank is one request to the knowledge reranker (``HINDSIGHT_API_KB_RERANKER_*``, Cohere's rerank
+#: API) holding the search's best hits, as many as ``kb_reranker_max_tokens`` holds: how deep it goes is
+#: what fits, not a count. A reranker built on a decision model (``decision_rerank_interface``) judges
+#: them side by side in that one request. It replaced up to 100 hits each judged alone (~9 requests on
+#: text and ~105 on PDF, one per page picture), fused with the search's order, then a Choice over the best
+#: five: a hit judged alone could not tell a cover page or a table of another entity from the page holding
+#: the answer. On ViDoRe V3 (nDCG@10, own language, one System One model throughout), by the tokens of
+#: hits in the request:
+#:   tokens of hits                markdown hr   markdown finance_fr   pdf hr
+#:   old rerank (~9 / ~105 req.)   70.47         57.39                 71.66
+#:   2 x 26k                       71.21         53.74                 69.98
+#:   60k                           72.55         54.48                 71.32
+#:   120k                          73.12         56.55                 71.86
+#:   200k                          72.75         56.55                 70.94
+#:   2 x 120k (in order / dealt)   72.61/72.87   55.86/56.32           70.45/71.51
+#: so one request: deeper or split, nothing more came back.
+#: What a page picture costs in the request, in tokens: 1,950 measured for a ViDoRe page at
+#: ``media.JUDGE_SIDE`` (1024 px), rounded up, as images are not in the tokenizer's count. Smaller pictures
+#: (768 or 512 px), each page's text cut to 512 tokens, or both, fit twice the pages and moved PDF less
+#: than half a point either way.
+JUDGE_PICTURE_TOKENS = 2_000
+#: A hit's framing in its request beyond its text: its place in the request and its own question.
+_CANDIDATE_TOKENS = 60
 
 #: A text hit is judged with the text around it, up to this many tokens: a 256-token passage alone lost
-#: what its page says about it. ViDoRe V3 markdown (Jev 1.14, own language) nDCG@10, the passage vs its
+#: what its page says about it. ViDoRe V3 markdown (own language) nDCG@10, the passage vs its
 #: whole page judged: finance_en 60.98 -> 72.61, hr 66.58 -> 70.31, pharmaceuticals 66.06 -> 67.75,
 #: industrial 56.60 -> 60.73.
+#: It still caps any hit's text (a PDF page's text layer). A text passage's context is TEXT_JUDGE_TOKENS.
 JUDGE_CONTEXT_TOKENS = 2048
-#: The best hits after fusion that one Choice then reorders (``DecisionModelReranker.pick``): each moves by
-#: its pick probability plus 1/log2(its place + 2), so a clear pick climbs and a coin toss keeps the order.
-#: 5 and 10 were within 0.5 nDCG@10 of each other on ViDoRe markdown; 5 keeps one request of 5 page images.
-RERANK_PICK = 5
-#: Passages loaded on each side of a text hit before trimming to ``JUDGE_CONTEXT_TOKENS``.
+#: A text hit's context: with 512-token passages, the passage itself. 2048 tokens put neighbouring clauses of
+#: a long contract in every candidate, and the reranker judged the clause next to the one asked for.
+#: LegalBench-RAG recall@5, no file names: 79.6 at 2048, 83.7 at 1024, 85.1 at 512, 78.6 at 256 (half a
+#: passage); with file names 86.8 -> 93.5. The ViDoRe gains above were measured with 256-token passages.
+TEXT_JUDGE_TOKENS = 512
+#: Passages loaded on each side of a text hit before trimming to ``TEXT_JUDGE_TOKENS``.
 _JUDGE_SPAN = 16
-#: How deep the rerank looks for its candidates, in multiples of ``kb_decision_model_candidates``:
-#: hits that share a candidate (``_reranked``) do not count, so the candidates come from further down.
-_JUDGE_POOL = 3
+#: Hits the rerank reads its candidates from, most: past it they keep the search's order. Hits that share
+#: a candidate (``_reranked``) are many, so the window fills from further down than its candidates.
+_JUDGE_POOL = 300
 
 
 def _around(run: list[KnowledgePassage], index: int, max_tokens: int) -> str:
@@ -187,26 +208,55 @@ def _around(run: list[KnowledgePassage], index: int, max_tokens: int) -> str:
     return "\n\n".join(p.text or "" for p in run[first : last + 1])
 
 
-def fused_order(size: int, model_scores: dict[int, float]) -> list[int]:
-    """The search slots ``0..size-1`` ordered by the fusion of their search rank and the decision model's
-    rank (``model_scores``: slot -> score). A slot the model did not judge (a video) takes its search rank
-    as its model rank. Ties keep the search's order."""
-    model_rank = {slot: slot for slot in range(size)}
-    for rank, slot in enumerate(sorted(model_scores, key=lambda s: -model_scores[s])):
-        model_rank[slot] = rank
-    fused = {
-        slot: 1 / (RERANK_FUSION_K + slot) + RERANK_MODEL_WEIGHT / (RERANK_FUSION_K + rank)
-        for slot, rank in model_rank.items()
-    }
-    return sorted(range(size), key=lambda slot: -fused[slot])
+def fitting(costs: list[int], window: int) -> int:
+    """How many of the candidates (their ``costs``, in search order) fit ``window`` tokens: the first one
+    that does not ends it, so the request always holds the search's best. At least one."""
+    used = 0
+    for n, cost in enumerate(costs):
+        used += cost
+        if used > window:
+            return max(1, n)
+    return len(costs)
 
 
-def picked_order(head: list[int], picked: dict[int, float]) -> list[int]:
-    """``head`` (candidates, best first) reordered by the pick: each picked candidate by its probability
-    (``picked``) plus ``1/log2(position+2)``, so a sure pick moves up and a split one keeps the order. Only
-    the picked candidates move, among their own positions: one the pick did not compare (a video) stays."""
-    slots = [m for m, n in enumerate(head) if n in picked]
-    ranked = sorted(slots, key=lambda m: -(picked[head[m]] + 1 / math.log2(m + 2)))
+#: How the reranker's order and the search's are fused (reciprocal rank fusion): a candidate scores
+#: 1/(K + its rerank place) + DOC_WEIGHT/(K + its document's place in the search).
+RERANK_FUSION_K = 10
+RERANK_DOCUMENT_WEIGHT = 2.0
+
+
+def reranked_order(head: list[int], scores: dict[int, float], documents: list[str]) -> list[int]:
+    """``head`` (candidates in search order) reordered by the reranker's ``scores`` fused with the search's
+    order of their documents (``documents[n]``: candidate n's document). Only scored candidates move, among
+    their own positions: one the reranker was not shown (a video) stays where it was.
+
+    Search and reranker are right about different things. The search finds which document a question is
+    about (it embeds each passage under its document's title); a reranker judges each passage alone and
+    picks the same clause from a document of the same kind just as readily. Its order alone put other
+    NDAs' clauses over the asked one's on LegalBench-RAG (NDA recall@5 64.1, search alone 97.6), while it
+    finds the passage inside a long document that search cannot (mergers 72.6, search alone 18.5).
+    Fusing its passage order with the search's document order: 87.2 recall@5, 79.4 by the reranker alone.
+    Fused with the search's passage order instead (each hit's own place), mergers fell to 40.7."""
+    slots = [m for m, n in enumerate(head) if n in scores]
+    by_rerank = sorted(slots, key=lambda m: -scores[head[m]])  # stable: the search's order breaks ties
+    place = {m: r for r, m in enumerate(by_rerank)}
+    document_place: dict[str, int] = {}
+    for m in slots:
+        document_place.setdefault(documents[head[m]], len(document_place))
+
+    # The document order counts by how much documents repeat among the candidates, squared: in full when a few
+    # long documents hold them all (LegalBench-RAG's contracts), hardly when each candidate is a document of its
+    # own (ViDoRe's pages). There the document order is the search's passage order, and fusing with it at full
+    # weight lost ViDoRe markdown nDCG@10 (hr 70.8 -> 64.2, finance_fr 54.2 -> 47.4, computer_science
+    # 83.7 -> 76.8) the way it lost LegalBench mergers above. Squared, by share, and at 2 for everything
+    # (a small listwise reranker; LegalBench recall@5, markdown hr nDCG@10):
+    #   at 2: 88.3, 64.2   by share: 87.7, 68.1   by share squared: 86.4, 70.1   at 0: 82.9, 70.8
+    weight = RERANK_DOCUMENT_WEIGHT * (1 - len(document_place) / len(slots)) ** 2 if slots else 0.0
+
+    def fused(m: int) -> float:
+        return 1 / (RERANK_FUSION_K + place[m]) + weight / (RERANK_FUSION_K + document_place[documents[head[m]]])
+
+    ranked = sorted(slots, key=lambda m: -fused(m))
     out = list(head)
     for slot, m in zip(slots, ranked, strict=True):
         out[slot] = head[m]
@@ -245,6 +295,34 @@ class IngestItem:
     tags: list[str] = field(default_factory=list)
     #: The ingestion strategy for this item; None falls back to the server's default.
     strategy: str | None = None
+    #: An uploaded file, read from where the HTTP layer spooled it to disk instead of from ``data``
+    #: (then empty): a 2 GB video read whole was 2 GB of the API's memory before it was even refused.
+    file: BinaryIO | None = None
+
+    @property
+    def size(self) -> int:
+        if self.file is None:
+            return len(self.data)
+        return self.file.seek(0, io.SEEK_END)
+
+    def chunks(self) -> Iterator[bytes]:
+        """Its content, ``_FILE_CHUNK`` at a time."""
+        if self.file is None:
+            yield self.data
+            return
+        self.file.seek(0)
+        while chunk := self.file.read(_FILE_CHUNK):
+            yield chunk
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        """``chunks`` with each disk read off the event loop."""
+        chunks = self.chunks()
+        while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
+            yield chunk
+
+
+#: How much of a file is read or written at once (the Postgres file store's chunk size).
+_FILE_CHUNK = 4 * 1024 * 1024
 
 
 @dataclass
@@ -271,6 +349,8 @@ class SearchRequest:
     budget: SearchBudget = "mid"
     # An MP4 clip to search with, alone or with the text and the image: all of them make one vector.
     query_video: bytes | None = None
+    # False keeps the search's own order; None (or True) reranks when the server has a reranker.
+    enable_reranking: bool | None = None
 
 
 SearchBudget = Literal["low", "mid", "high"]
@@ -364,7 +444,7 @@ class SearchTrace:
     hits: list[TracedHit] = field(default_factory=list)
     tokens_used: int = 0
     budget_steps: list[BudgetStep] = field(default_factory=list)
-    #: Each phase's wall time (open_bank, embed, store.search, context), in seconds.
+    #: Each phase's wall time (open_bank, embed, store.search and its store.* parts, rerank, context), in seconds.
     seconds: dict[str, float] = field(default_factory=dict)
 
 
@@ -461,7 +541,7 @@ def _work(entry: _Entry, saved: _Saved) -> _Work:
         entry.plan.strategy,
         entry.plan.handler,
         saved.was_split,
-        len(entry.item.data),
+        entry.item.size,
     )
 
 
@@ -487,8 +567,8 @@ def _content_tokens(item: IngestItem) -> int:
     """A document's billable content size. Text (the text-ingest API, or an uploaded .txt/.md) is
     counted by its tokens; any other file is counted by its size at ``_MEDIA_BYTES_PER_CONTENT_TOKEN``."""
     if (item.content_type or "").startswith("text/"):
-        return count_tokens(item.data.decode("utf-8", "ignore"))
-    return -(-len(item.data) // _MEDIA_BYTES_PER_CONTENT_TOKEN)  # ceil(bytes / rate)
+        return sum(count_tokens(chunk.decode("utf-8", "ignore")) for chunk in item.chunks())
+    return -(-item.size // _MEDIA_BYTES_PER_CONTENT_TOKEN)  # ceil(bytes / rate)
 
 
 class _MemoryBudget:
@@ -548,6 +628,10 @@ def _children(work: list[_Work], budget: int) -> list[list[_Work]]:
         out[-1].append(w)
         size += w.size
     return out
+
+
+#: How many of its first words a text document with no title from its file name takes as its title.
+OPENING_TITLE_WORDS = 40
 
 
 @dataclass
@@ -620,7 +704,7 @@ class KnowledgeService:
         self._engine = engine
         self._embedder: KnowledgeEmbedder | None = None
         self._store: KnowledgeStore | None = None
-        self._reranker: DecisionModelReranker | None = None
+        self._reranker: CohereCompatibleRerankClient | None = None
         self._reranker_resolved = False
 
     # --- wiring -----------------------------------------------------------------------------
@@ -632,11 +716,16 @@ class KnowledgeService:
         return self._embedder
 
     @property
-    def reranker(self) -> DecisionModelReranker | None:
-        """Recall's decision reranker on the knowledge decision model, or None when none is set up for it."""
+    def reranker(self) -> CohereCompatibleRerankClient | None:
+        """The knowledge reranker (``HINDSIGHT_API_KB_RERANKER_*``), or None when none is set up."""
         if not self._reranker_resolved:
-            setup = get_config().decision_model_config("kb")
-            self._reranker = DecisionModelReranker.from_config(setup) if setup else None
+            config = get_config()
+            if config.kb_reranker_url and config.kb_reranker_model:
+                self._reranker = CohereCompatibleRerankClient(
+                    api_key=config.kb_reranker_api_key or "",
+                    model=config.kb_reranker_model,
+                    rerank_url=config.kb_reranker_url,
+                )
             self._reranker_resolved = True
         return self._reranker
 
@@ -670,16 +759,22 @@ class KnowledgeService:
         bank_id: str,
         operation: KnowledgeBankReadOperation | KnowledgeBankWriteOperation,
         request_context: RequestContext,
+        rerank: bool | None = None,
     ) -> None:
-        """The operation validator's knowledge-bank hook for one operation (the memory-bank hooks never run
-        for a knowledge bank). Run before the bank's existence is checked, so a caller who may not touch
-        a bank cannot learn whether it exists from a 404."""
+        """The operation validator's knowledge-bank hook for one operation. The memory-bank hooks never run
+        for a knowledge bank: every /v1/default/banks/{bank_id} route and MCP tool refuses one
+        (``MemoryEngine.refuse_knowledge_bank``), and the engine calls made from here pass
+        ``_knowledge_bank=True`` where they would otherwise run them. Run before the bank's existence is
+        checked, so a caller who may not touch a bank cannot learn whether it exists from a 404.
+        ``rerank`` is a search's: whether it is to be reranked, None for any other operation."""
         validator = self._engine._operation_validator
         if validator is None:
             return
         if isinstance(operation, KnowledgeBankReadOperation):
             verdict = validator.validate_knowledge_bank_read(
-                KnowledgeBankReadContext(bank_id=bank_id, operation=operation, request_context=request_context)
+                KnowledgeBankReadContext(
+                    bank_id=bank_id, operation=operation, request_context=request_context, rerank=rerank
+                )
             )
         else:
             verdict = validator.validate_knowledge_bank_write(
@@ -694,6 +789,8 @@ class KnowledgeService:
         request_context: RequestContext,
         *,
         needs_vectors: bool = True,
+        check_exists: bool = True,
+        rerank: bool | None = None,
     ) -> None:
         # ``needs_vectors=False`` for an operation that never reads or writes a vector (a delete): the
         # store's first-use setup asks the embedder for its size, and an unreachable embedder must not
@@ -702,8 +799,10 @@ class KnowledgeService:
             await self._ready(request_context)
         else:
             await self._engine._authenticate_tenant(request_context)
-        await self._authorize(bank_id, operation, request_context)
-        await self._require_bank(bank_id)
+        await self._authorize(bank_id, operation, request_context, rerank)
+        # ``check_exists=False`` for a search, which checks it in its own statement (``KnowledgeStore.search``).
+        if check_exists:
+            await self._require_bank(bank_id)
 
     async def create_bank(self, bank_id: str, request_context: RequestContext) -> KnowledgeBankInfo:
         await self._ready(request_context)
@@ -735,6 +834,8 @@ class KnowledgeService:
                     uuid.uuid4(),
                     KIND,
                 )
+        # Outside the insert, on every create: a bank whose index build failed gets it on a retry.
+        await self.store.bank_created(bank_id)
         return await self.get_bank(bank_id, request_context)
 
     async def list_banks(
@@ -841,6 +942,7 @@ class KnowledgeService:
                 break
             await asyncio.sleep(1)
         await self._engine.delete_bank(bank_id, request_context=request_context, _knowledge_bank=True)
+        await self.store.bank_deleted(bank_id)
         await self._engine._file_storage.delete_prefix(f"{bank_storage_prefix(bank_id)}kb/")
         await self._on_delete_complete(bank_id, request_context, passages_removed, content_tokens_removed)
 
@@ -920,16 +1022,22 @@ class KnowledgeService:
 
     def _check_item(self, item: IngestItem, settings: KnowledgeBankSettings, *, depth: int = 0) -> _Plan:
         """How the file will be split; refuses what cannot be ingested."""
-        limit = get_config().kb_max_file_mb * 1024 * 1024
-        if len(item.data) > limit:
+        kind = media.classify(item.content_type, item.filename)
+        config = get_config()
+        media_type = media.media_type_of(kind, item.filename) if kind else None
+        typed = config.kb_max_file_mb_by_media_type.get(media_type or "")
+        limit_mb = typed or config.kb_max_file_mb
+        size = item.size
+        if size > limit_mb * 1024 * 1024:
+            env = "HINDSIGHT_API_KB_MAX_FILE_MB_BY_MEDIA_TYPE" if typed else "HINDSIGHT_API_KB_MAX_FILE_MB"
             raise KnowledgeBankError(
-                f"'{item.filename}' is {len(item.data) / 1048576:.1f}MB; the limit is "
-                f"{get_config().kb_max_file_mb}MB (HINDSIGHT_API_KB_MAX_FILE_MB)",
+                f"'{item.filename}' is {size / 1048576:.1f}MB; the limit"
+                + (f" for {media_type}" if typed else "")
+                + f" is {limit_mb}MB ({env})",
                 413,
             )
-        if not item.data:
+        if not size:
             raise KnowledgeBankError(f"'{item.filename}' is empty")
-        kind = media.classify(item.content_type, item.filename)
         strategy = self._strategy(item.strategy)
         # A file inside a file inside ... stops at MAX_DEPTH: deeper ones are chunked as they are.
         handler = (
@@ -998,7 +1106,11 @@ class KnowledgeService:
             f"|{s.image_tokens}|{s.audio_window_seconds}|{s.video_window_seconds}"
             f"|{s.media_overlap_seconds}|{c.kb_pdf_text_weight}|{s.pdf_bands}|{s.text_passage_tokens}"
         )
-        return hashlib.sha256(item.data + settings.encode()).hexdigest()
+        digest = hashlib.sha256()
+        for chunk in item.chunks():
+            digest.update(chunk)
+        digest.update(settings.encode())
+        return digest.hexdigest()
 
     async def ingest(
         self, bank_id: str, items: list[IngestItem], request_context: RequestContext, *, wait: bool = False
@@ -1121,7 +1233,8 @@ class KnowledgeService:
         for e in entries:
             item = e.item
             item.filename = item.filename or f"{e.document_id}.md"
-            content_hash = self._content_hash(item, e.plan, settings)
+            # Off the event loop: both read the whole file (hundreds of MB), and every request waited meanwhile.
+            content_hash = await asyncio.to_thread(self._content_hash, item, e.plan, settings)
             before = existing.get(e.document_id)
             if (
                 before
@@ -1135,6 +1248,7 @@ class KnowledgeService:
             ):
                 saved.append(None)  # unchanged: nothing to do
                 continue
+            content_tokens = await asyncio.to_thread(_content_tokens, item)
             storage_key = f"{bank_storage_prefix(bank_id)}kb/files/{uuid.uuid4()}/{key_segment(item.filename)}"
             files.append((storage_key, e))
             # A ready document without passages is one a strategy split into files (anything else ready
@@ -1149,7 +1263,7 @@ class KnowledgeService:
                     content_type=item.content_type,
                     # A type only a strategy reads is filed as a document until it is split.
                     media_type=media.media_type_of(e.plan.kind, item.filename) if e.plan.kind else "document",
-                    size_bytes=len(item.data),
+                    size_bytes=item.size,
                     storage_key=storage_key,
                     content_hash=content_hash,
                     status="pending",
@@ -1157,7 +1271,7 @@ class KnowledgeService:
                     passage_count=before.passage_count if before else 0,
                     tags=item.tags,
                     source_document_id=e.source_document_id,
-                    content_tokens=_content_tokens(item),
+                    content_tokens=content_tokens,
                 )
             )
         # Saved one after another, these were most of an ingest's time (a commit each on Postgres, a few
@@ -1166,11 +1280,11 @@ class KnowledgeService:
 
         async def store(key: str, e: _Entry) -> None:
             async with limit:
-                await self._engine._file_storage.store(
-                    file_data=e.item.data,
-                    key=key,
-                    metadata={"content_type": e.item.content_type, "bank_id": bank_id, "document_id": e.document_id},
-                )
+                metadata = {"content_type": e.item.content_type, "bank_id": bank_id, "document_id": e.document_id}
+                if e.item.file is None:
+                    await self._engine._file_storage.store(file_data=e.item.data, key=key, metadata=metadata)
+                else:  # in pieces, never whole
+                    await self._engine._file_storage.store_stream(key=key, stream=e.item.stream(), metadata=metadata)
 
         await asyncio.gather(*(store(key, e) for key, e in files))
         previous = await self.store.put_documents(bank_id, rows)
@@ -1191,7 +1305,7 @@ class KnowledgeService:
     # --- ingest (worker) --------------------------------------------------------------------
 
     def _drafts(
-        self, document: KnowledgeDocument, data: bytes, s: KnowledgeBankSettings
+        self, document: KnowledgeDocument, data: media.Source, s: KnowledgeBankSettings
     ) -> Iterator[media.PassageDraft]:
         kind = media.classify(document.content_type, document.filename)
         if kind == "pdf":
@@ -1202,7 +1316,7 @@ class KnowledgeService:
                 bands=s.pdf_bands,
             )
         if kind == "image":
-            return iter(media.split_image(data))
+            return iter(media.split_image(data, max_megapixels=get_config().kb_max_image_megapixels))
         if kind in ("audio", "video"):
             window = s.audio_window_seconds if kind == "audio" else s.video_window_seconds
             return media.split_media(
@@ -1211,6 +1325,7 @@ class KnowledgeService:
                 window_seconds=window,
                 overlap_seconds=s.media_overlap_seconds,
                 max_seconds=s.max_media_seconds,
+                max_video_work_seconds=get_config().kb_max_video_work_seconds,
             )
         text = media.read_text(data, document.filename)
         return iter(media.split_text(text, tokens=s.text_passage_tokens))
@@ -1544,6 +1659,11 @@ class KnowledgeService:
                         and not doc.replaced
                         and (draft := await _split(_next_draft, drafts)) is not None
                     ):
+                        if doc.queued == 0 and doc.title is None and draft.modality == "text" and draft.text:
+                            # A text document whose file name says nothing (an id, "lb-0605.txt") takes its
+                            # opening words as its title, so every passage is embedded with what the document
+                            # is (its kind, its parties), not alone. LegalBench-RAG CUAD, first 50 questions: 78 -> 89 recall@5.
+                            doc.title = " ".join(draft.text.split()[:OPENING_TITLE_WORDS])
                         cost = _passage_estimate(draft)
                         if budget.limit > 0 and doc.reserved + cost > budget.limit and doc.queued > doc.staged:
                             await stage(doc)
@@ -1577,12 +1697,22 @@ class KnowledgeService:
             for d in failed:
                 await self._delete_keys(d.media_keys)
             if failed:
-                await self.store.set_statuses(
-                    bank_id,
-                    [
-                        StatusUpdate(d.work.document_id, "failed", str(d.error)[:2000], d.work.storage_key)
-                        for d in failed
-                    ],
+                # A file that failed for good (unreadable, or over a limit) goes with its passages: it holds
+                # nothing to search, and kept, it would be stored with nothing accounting for it. The
+                # document stays, failed, with the reason; uploading the file again starts over.
+                dropped = set(
+                    await self.store.set_statuses(
+                        bank_id,
+                        [
+                            StatusUpdate(
+                                d.work.document_id, "failed", str(d.error)[:2000], d.work.storage_key, drop_file=True
+                            )
+                            for d in failed
+                        ],
+                    )
+                )
+                await self._delete_keys(
+                    [d.work.storage_key for d in failed if d.work.document_id in dropped and d.work.storage_key]
                 )
             committed_passages = sum(d.committed_passages for d in kept)
             committed_content_tokens = sum(d.document.content_tokens for d in kept)
@@ -1615,15 +1745,16 @@ class KnowledgeService:
             pending = [d for d in docs if d.work.document_id not in committed]
             for d in pending:
                 await self._delete_keys(d.media_keys)
-            # An embedder still rate-limiting is deferred by the worker, not failed (worker/backpressure.py),
-            # so its documents stay on their way whatever the retries left.
-            from ..worker.backpressure import is_store_backpressure, is_upstream_rate_limit
+            # A store shedding the write is deferred by the worker, not failed (worker/backpressure.py), so its
+            # documents stay on their way whatever the retries left. An embedder still answering 429 is not: it
+            # spends a retry like a retain's does, so a quota that never clears (a spend cap) fails (#7043).
+            from ..worker.backpressure import is_store_backpressure
 
             # A ValueError is permanent (the engine marks the operation failed without a retry, e.g. a
             # write at another vector size than the bank's): left pending, its documents would wait for
             # a retry that never comes.
             permanent = isinstance(exc, ValueError)
-            on_its_way = not permanent and (retries_left or is_upstream_rate_limit(exc) or is_store_backpressure(exc))
+            on_its_way = not permanent and (retries_left or is_store_backpressure(exc))
             status: DocumentStatus = "pending" if on_its_way else "failed"
             note = f"retrying after: {exc!r}" if on_its_way else repr(exc)
             await self.store.set_statuses(
@@ -1641,16 +1772,23 @@ class KnowledgeService:
     ) -> Iterator[media.PassageDraft] | None:
         """One document's passages to embed, as a lazy iterator; None when its strategy split it into files."""
         document, w = doc.document, doc.work
+        if w.handler is None:
+            # To a local file, in pieces: the splitters open it by name and read as far as they need, so a
+            # 2 GB video costs a window's worth of memory, not 2 GB (it was read whole, then cut).
+            path = await self._download(w.storage_key, document.filename)
+            # Splitting is blocking (pdfium, PyAV): it runs in a thread, one draft at a time.
+            try:
+                drafts = await _split(self._drafts, document, path, settings)
+            except BaseException:
+                _unlink(path)
+                raise
+            return _deleting(path, drafts)
         async with _timing.timed("file.read"):
             try:
+                # ponytail: an extension takes bytes, so its file is read whole; a path when one needs more.
                 data = await self._engine._file_storage.retrieve(w.storage_key)
             except FileNotFoundError as exc:
-                # Only the stored original being gone means "superseded or lost" to the batch; a missing
-                # file further in (a splitter's helper, a temp file) stays an ordinary, retried error.
                 raise _FileGone(str(exc)) from exc
-        if w.handler is None:
-            # Splitting is blocking (pdfium, PyAV): it runs in a thread, one draft at a time.
-            return await _split(self._drafts, document, data, settings)
         made = await ingest_strategy.load_extension(w.handler).ingest(
             ingest_strategy.IngestFile(
                 bank_id=bank_id,
@@ -1669,6 +1807,25 @@ class KnowledgeService:
         for d in emitted:
             self._check_passage_modality(d.modality, settings)
         return iter(emitted)
+
+    async def _download(self, key: str, filename: str | None) -> str:
+        """A local copy of stored file ``key``, written in pieces; the caller deletes it. It keeps the file's
+        extension: ffmpeg reads a raw stream (an .aac with an ID3 tag) only with that hint."""
+        fd, path = tempfile.mkstemp(prefix="hs-kb-src-", suffix=Path(filename or "").suffix[:16])
+        try:
+            async with _timing.timed("file.read"):
+                with os.fdopen(fd, "wb") as f:
+                    async for chunk in self._engine._file_storage.retrieve_stream(key):
+                        await asyncio.to_thread(f.write, chunk)
+        except FileNotFoundError as exc:
+            _unlink(path)
+            # Only the stored original being gone means "superseded or lost" to the batch; a missing
+            # file further in (a splitter's helper, a temp file) stays an ordinary, retried error.
+            raise _FileGone(str(exc)) from exc
+        except BaseException:
+            _unlink(path)
+            raise
+        return path
 
     async def _embed_round(
         self,
@@ -1864,6 +2021,85 @@ class KnowledgeService:
         await self._open_bank(bank_id, KnowledgeBankReadOperation.LIST_KNOWLEDGE_BANK_TAGS, request_context)
         return await self.store.list_tags(bank_id, pattern=pattern, limit=limit, offset=offset)
 
+    # --- background jobs --------------------------------------------------------------------
+    # The same job table and code as a memory bank's, reached only through here: the memory-bank job
+    # endpoints refuse a knowledge bank, and ``_knowledge_bank=True`` skips the memory hooks.
+
+    async def list_operations(
+        self,
+        bank_id: str,
+        request_context: RequestContext,
+        *,
+        status: str | None,
+        task_type: str | None,
+        limit: int,
+        offset: int,
+        exclude_parents: bool,
+    ) -> dict[str, Any]:
+        await self._open_bank(
+            bank_id, KnowledgeBankReadOperation.LIST_KNOWLEDGE_BANK_OPERATIONS, request_context, needs_vectors=False
+        )
+        return await self._engine.list_operations(
+            bank_id,
+            status=status,
+            task_type=task_type,
+            limit=limit,
+            offset=offset,
+            exclude_parents=exclude_parents,
+            request_context=request_context,
+            _knowledge_bank=True,
+        )
+
+    async def get_operation(
+        self, bank_id: str, operation_id: str, request_context: RequestContext, *, include_payload: bool
+    ) -> dict[str, Any]:
+        await self._open_bank(
+            bank_id, KnowledgeBankReadOperation.GET_KNOWLEDGE_BANK_OPERATION, request_context, needs_vectors=False
+        )
+        return await self._engine.get_operation_status(
+            bank_id,
+            operation_id,
+            request_context=request_context,
+            include_payload=include_payload,
+            _knowledge_bank=True,
+        )
+
+    async def cancel_operation(
+        self, bank_id: str, operation_id: str, request_context: RequestContext
+    ) -> dict[str, Any]:
+        await self._open_bank(
+            bank_id, KnowledgeBankWriteOperation.CANCEL_KNOWLEDGE_BANK_OPERATION, request_context, needs_vectors=False
+        )
+        return await self._job_call(
+            self._engine.cancel_operation(bank_id, operation_id, request_context=request_context, _knowledge_bank=True)
+        )
+
+    async def retry_operation(self, bank_id: str, operation_id: str, request_context: RequestContext) -> dict[str, Any]:
+        await self._open_bank(
+            bank_id, KnowledgeBankWriteOperation.RETRY_KNOWLEDGE_BANK_OPERATION, request_context, needs_vectors=False
+        )
+        return await self._job_call(
+            self._engine.retry_operation(bank_id, operation_id, request_context=request_context, _knowledge_bank=True)
+        )
+
+    async def delete_operation(
+        self, bank_id: str, operation_id: str, request_context: RequestContext
+    ) -> dict[str, Any]:
+        await self._open_bank(
+            bank_id, KnowledgeBankWriteOperation.DELETE_KNOWLEDGE_BANK_OPERATION, request_context, needs_vectors=False
+        )
+        return await self._job_call(
+            self._engine.delete_operation(bank_id, operation_id, request_context=request_context, _knowledge_bank=True)
+        )
+
+    @staticmethod
+    async def _job_call(call: Awaitable[dict[str, Any]]) -> dict[str, Any]:
+        """The engine's job writes say "no such job" with a ValueError, which the memory routes answer 404."""
+        try:
+            return await call
+        except ValueError as e:
+            raise KnowledgeBankError(str(e), 404) from e
+
     async def timeseries(
         self,
         bank_id: str,
@@ -1904,20 +2140,38 @@ class KnowledgeService:
             # of the bank, and the two are each a network round trip. The store is not touched until
             # the bank is open, so a caller refused by the checks still learns nothing about it.
             embedding = asyncio.ensure_future(self._embed_query(request))
+            # Decided before the bank is opened, so the read gate sees it (``KnowledgeBankReadContext.rerank``).
+            wants_rerank = request.enable_reranking
+            if wants_rerank is None:
+                wants_rerank = get_config().kb_enable_reranking
+            rerank = self.reranker is not None and wants_rerank
             try:
                 async with _timing.timed("open_bank"):
-                    await self._open_bank(bank_id, KnowledgeBankReadOperation.SEARCH_KNOWLEDGE_BANK, request_context)
+                    # The store's search finds out in its own statement that the bank is not a knowledge
+                    # bank, except when fuzzy tags must first be resolved against the bank's tags: a
+                    # missing bank has none, and that would answer 422 where it is a 404.
+                    await self._open_bank(
+                        bank_id,
+                        KnowledgeBankReadOperation.SEARCH_KNOWLEDGE_BANK,
+                        request_context,
+                        check_exists=needs_resolution(request.filters.tag_groups),
+                        rerank=rerank,
+                    )
             except BaseException:
                 embedding.cancel()
                 raise
             vector = await embedding
             request = await self._with_exact_tag_groups(bank_id, request)
             async with _timing.timed("store.search"):
-                hits = await self._search(bank_id, request, vector, trace)
+                try:
+                    found = await self._search(bank_id, request, vector, rerank, trace)
+                except KnowledgeBankNotFound as exc:
+                    raise KnowledgeBankError(f"knowledge bank '{bank_id}' not found", 404) from exc
             async with _timing.timed("rerank"):
-                hits = await self._reranked(bank_id, request, hits)
+                reranked = await self._reranked(request, found) if rerank else None
+            hits = reranked if reranked is not None else found.hits
             async with _timing.timed("context"):
-                budgeted = await self._within_budget(bank_id, hits, request.max_tokens, trace)
+                budgeted = self._within_budget(hits, found.nearby, request.max_tokens, trace)
             if trace is not None:
                 trace.seconds = dict(timing.seconds)
             # Fires even with no results: a search is a search.
@@ -1929,6 +2183,7 @@ class KnowledgeService:
                         request_context=request_context,
                         results_tokens=budgeted.tokens_used,
                         result_count=len(budgeted.items),
+                        reranked=reranked is not None,
                     )
                 )
             )
@@ -1993,8 +2248,13 @@ class KnowledgeService:
                 raise KnowledgeBankError(str(exc), 415) from exc
 
     async def _search(
-        self, bank_id: str, request: SearchRequest, vector: list[float], trace: SearchTrace | None = None
-    ) -> list[SearchHit]:
+        self,
+        bank_id: str,
+        request: SearchRequest,
+        vector: list[float],
+        rerank: bool,
+        trace: SearchTrace | None = None,
+    ) -> StoreSearchResult:
         return await self.store.search(
             bank_id,
             vector,
@@ -2003,118 +2263,147 @@ class KnowledgeService:
             text_weight=get_config().kb_pdf_text_weight,
             query_text=request.query,
             keyword_weight=get_config().kb_keyword_weight,
+            # What the reranker shows around a text hit, or else what the budget may widen it by.
+            around=_JUDGE_SPAN if rerank else MAX_CONTEXT_PASSAGES - 1,
             trace=trace.store if trace is not None else None,
         )
 
-    async def _reranked(self, bank_id: str, request: SearchRequest, hits: list[SearchHit]) -> list[SearchHit]:
-        """``hits`` with the best ``kb_decision_model_candidates`` candidates reordered by fusing the
-        search's order with the decision model's (``RERANK_FUSION_K``); the rest keep the search's order.
+    async def _reranked(self, request: SearchRequest, found: StoreSearchResult) -> list[SearchHit] | None:
+        """``hits`` with the best of them reordered by the knowledge reranker; the rest keep the search's order.
+        None when no rerank request was sent (nothing to rerank by, or too few hits to compare): the search's
+        order stands, and the post-search hook reports the search as not reranked.
 
-        A text hit is judged with the text around it (``JUDGE_CONTEXT_TOKENS``), and hits that would show the
-        model the same text (pieces of one short page) are one candidate, judged once, kept together in the
-        search's order. An image or PDF page hit is judged by its picture (``media.judge_picture``) along with
-        any text it holds. A video hit is not judged: it keeps its search position in the fusion. Only a
-        search with text is reranked: the questions ask about it."""
+        Candidates go in search order into one request, as many as ``kb_reranker_max_tokens`` holds counted
+        with ``kb_reranker_tokenizer`` (``fitting``): how deep the rerank goes is what fits, not a count. A
+        ``low`` budget holds at most ``DEFAULT_KB_RERANKER_LOW_TOKENS``, a faster request. A text hit is
+        shown with the text around it, any hit's text capped at ``JUDGE_CONTEXT_TOKENS``, and hits that
+        would show the same text (pieces of one short page) are one candidate, kept together in the search's
+        order. With ``kb_reranker_images``, an image or PDF page hit is shown by its picture
+        (``media.judge_picture``) and its text, and, with ``kb_reranker_query_images``, a search by an image
+        is reranked with that picture as its query, with or without text. A video hit is not shown: it keeps
+        its search place. A search is reranked when it has text or a picture the reranker takes: the reranker
+        scores the hits against it. A search by a video (alone or with text) is reranked by its text, never by
+        the clip."""
+        hits = found.hits
         reranker = self.reranker
-        query = (request.query or "").strip()
-        if reranker is None or not query:
-            return hits
-        candidates = get_config().kb_decision_model_candidates
-        pool = hits[: candidates * _JUDGE_POOL]
-        texts = await self._judged_texts(bank_id, pool)
-        # Candidates in search order, each the hits sharing what the model would read. On ViDoRe markdown
-        # the best 100 hits held a median 43 distinct pages: the rest were pieces of those pages, judged
-        # again on the same page.
+        text = (request.query or "").strip()
+        config = get_config()
+        query_picture = (
+            await self._query_picture(request)
+            if config.kb_reranker_images and config.kb_reranker_query_images
+            else None
+        )
+        if reranker is None or not (text or query_picture):
+            return None
+        query: str | dict[str, str] = text
+        if query_picture is not None:
+            query = {"type": "image", "b64": base64.b64encode(query_picture).decode()}
+            if text:
+                query["text"] = text
+        pool = hits[:_JUDGE_POOL]
+        texts = _judged_texts(pool, found.nearby)
+        # Candidates in search order, each the hits sharing what the reranker would read. On ViDoRe markdown
+        # the best 100 hits held a median 43 distinct pages: the rest were pieces of those pages.
         groups: list[list[int]] = []
         group_of: dict[tuple[str, str | int], int] = {}
         for i, hit in enumerate(pool):
             same: tuple[str, str | int] = ("text", texts[i]) if hit.passage.modality == "text" else ("hit", i)
             if same in group_of:
                 groups[group_of[same]].append(i)
-            elif len(groups) < candidates:
+            else:
                 group_of[same] = len(groups)
                 groups.append([i])
-        # Videos are left out: judged by four still frames (decision models take images, not video), a
-        # clip ranked worse than search alone (MSR-VTT nDCG@10 65.85 -> 61.54). Until a model reads video.
-        judged = [n for n, group in enumerate(groups) if pool[group[0]].passage.modality != "video"]
-        if len(judged) < 2:
-            return hits
-        # A decision model that takes no images (OpenAI's) judges every hit by its text.
-        pictures = (
-            await asyncio.gather(*(self._picture(pool[groups[n][0]]) for n in judged))
-            if reranker.takes_images
-            else [None] * len(judged)
-        )
-        docs: list[str] = []
-        assets: dict[str, DecisionAsset] = {}
-        for n, picture in zip(judged, pictures, strict=True):
-            text = texts[groups[n][0]]
-            if picture is None:
-                docs.append(text)
-                continue
-            # The placeholder leads: a long page text is capped from its end, never cutting it off.
-            key = f"hs-kb-hit-{n:04d}"
-            assets[key] = DecisionAsset(format="jpg", data_base64=base64.b64encode(picture).decode())
-            docs.append(f"{key}\n\n{text}" if text else key)
-        # A page with a picture is also asked by its text alone, and the two answers averaged: the picture
-        # alone misled on text-heavy pages. ViDoRe V3 PDF nDCG@10, own language, picture+text vs the mean of
-        # both: hr 71.66 -> 71.93, computer_science 84.11 -> 85.08, pharmaceuticals 72.71 -> 72.43,
-        # finance_en 75.80 -> 76.10, industrial 63.17 -> 63.17, finance_fr 58.42 -> 58.92, energy 74.47 -> 75.27.
-        also = [m for m, n in enumerate(judged) if texts[groups[n][0]] and docs[m] != texts[groups[n][0]]]
-        try:
-            answers = await reranker.nouls(query, docs + [texts[groups[judged[m]][0]] for m in also], assets)
-            scores = answers[: len(docs)]
-            for extra, m in zip(answers[len(docs) :], also, strict=True):
-                first = scores[m]
-                if first is not None and extra is not None:
-                    scores[m] = (first + extra) / 2
-            order = fused_order(
-                len(groups), {n: s if s is not None else 0.0 for n, s in zip(judged, scores, strict=True)}
-            )
-            # The best few, compared in one question: a judgement per hit cannot tell which of several
-            # good hits is best. Videos stay out, as above.
-            doc_of = dict(zip(judged, docs, strict=True))
-            top = [n for n in order[:RERANK_PICK] if n in doc_of]
-            if len(top) > 1:
-                probabilities = await reranker.pick(query, [doc_of[n] for n in top], assets)
-                order[:RERANK_PICK] = picked_order(order[:RERANK_PICK], dict(zip(top, probabilities, strict=True)))
-        except (aiohttp.ClientError, UpstreamHTTPError, DecisionRefusedError) as exc:
-            # Named for what failed: the routes report any other upstream error as the embedder's outage.
-            raise KnowledgeBankError(f"knowledge decision model unavailable: {exc}", 503) from exc
-        ranked = [i for n in order for i in groups[n]]
-        kept = set(ranked)
-        return [pool[i] for i in ranked] + [h for i, h in enumerate(pool) if i not in kept] + hits[len(pool) :]
-
-    async def _judged_texts(self, bank_id: str, hits: list[SearchHit]) -> list[str]:
-        """The text each hit is judged by: a text passage with the passages around it, grown evenly on both
-        sides up to ``JUDGE_CONTEXT_TOKENS``; any other hit its own text."""
-
-        def span(hit: SearchHit) -> tuple[str, int, int]:
-            index = hit.passage.index
-            return hit.document.document_id, max(0, index - _JUDGE_SPAN), index + _JUDGE_SPAN
-
-        found = await self.store.passage_ranges(bank_id, [span(h) for h in hits if h.passage.modality == "text"])
-        out = []
-        for hit in hits:
-            own = hit.passage.text or ""
-            if hit.passage.modality != "text":
-                out.append(own)
-                continue
-            out.append(_around(found.get(span(hit), []), hit.passage.index, JUDGE_CONTEXT_TOKENS) or own)
-        return out
-
-    async def _picture(self, hit: SearchHit) -> bytes | None:
-        """The JPEG a decision model judges an image or PDF page hit by, or None for a hit judged by its text:
-        any other hit, and a picture System One would refuse (a side under 280 px, as a small photo or a long
-        receipt shrunk to fit), since one refused image fails the whole request."""
-        if hit.passage.modality != "image" or not hit.passage.media_key:
+        # Videos are left out: judged by four still frames (rerankers take images, not video), a clip
+        # ranked worse than search alone (MSR-VTT nDCG@10 65.85 -> 61.54). Until a reranker reads video.
+        shown = [n for n, group in enumerate(groups) if pool[group[0]].passage.modality != "video"]
+        if len(shown) < 2:
             return None
-        data = await self._engine._file_storage.retrieve(hit.passage.media_key)
-        picture = await asyncio.to_thread(media.judge_picture, data)
-        return picture if jev_accepts("image/jpeg", picture) else None
+        encoding = config.kb_reranker_tokenizer
 
-    async def _within_budget(
-        self, bank_id: str, hits: list[SearchHit], max_tokens: int, trace: SearchTrace | None = None
+        def capped(text: str) -> str:
+            # In the reranker's own tokens: the request is counted in them, and a page's own text (a PDF's
+            # text layer) is not trimmed like a text hit's context, so one long page could fill the request.
+            if count_tokens(text, encoding) <= JUDGE_CONTEXT_TOKENS:
+                return text
+            return truncate_to_tokens(text, JUDGE_CONTEXT_TOKENS, encoding).text
+
+        # Each candidate under its document's title, as its passages were embedded ("title: ... | text:").
+        # Alone, a clause every contract of a kind has ("the Recipient shall return or destroy ...") cannot be
+        # told from the same clause in another one: on LegalBench-RAG's NDAs the reranker put other NDAs'
+        # clauses over the asked one's (recall@5 26.3) while search alone had it first.
+        shown_text = [capped(_titled(pool[groups[n][0]], texts[groups[n][0]])) for n in shown]
+        has_picture = [
+            config.kb_reranker_images
+            and pool[groups[n][0]].passage.modality == "image"
+            and bool(pool[groups[n][0]].passage.media_key)
+            for n in shown
+        ]
+        costs = [
+            count_tokens(text, encoding) + _CANDIDATE_TOKENS + (JUDGE_PICTURE_TOKENS if picture else 0)
+            for text, picture in zip(shown_text, has_picture, strict=True)
+        ]
+        window = config.kb_reranker_max_tokens
+        if request.budget == "low":
+            window = min(window, DEFAULT_KB_RERANKER_LOW_TOKENS)
+        # The query rides in the request too, its picture with it.
+        query_cost = count_tokens(text, encoding) + _CANDIDATE_TOKENS + (JUDGE_PICTURE_TOKENS if query_picture else 0)
+        seen = list(range(fitting(costs, window - query_cost)))
+        pictures = await self._pictures([pool[groups[shown[m]][0]] if has_picture[m] else None for m in seen])
+        documents: list[str | dict[str, str]] = [
+            shown_text[m]
+            if picture is None
+            else {"type": "image", "b64": base64.b64encode(picture).decode(), "text": shown_text[m]}
+            for m, picture in zip(seen, pictures, strict=True)
+        ]
+        policy = reranker_retry_policy()
+        try:
+            scores = await acall_with_retry(
+                lambda: reranker.scores(query, documents),
+                policy=policy,
+                budget=policy.new_budget(),
+                provider="kb_reranker",
+            )
+        except (aiohttp.ClientError, UpstreamHTTPError, TimeoutError) as exc:
+            # Named for what failed: the routes report any other upstream error as the embedder's outage.
+            raise KnowledgeBankError(f"knowledge reranker unavailable: {exc}", 503) from exc
+        score_of = {shown[m]: score for m, score in zip(seen, scores, strict=True)}
+        # The head is every candidate up to the last one shown, videos among them in their places.
+        head = list(range(max(score_of) + 1))
+        fused_documents = [fusion_document(pool[g[0]]) for g in groups]
+        order = reranked_order(head, score_of, fused_documents) + list(range(len(head), len(groups)))
+        return [pool[i] for n in order for i in groups[n]] + hits[len(pool) :]
+
+    async def _query_picture(self, request: SearchRequest) -> bytes | None:
+        """The JPEG the reranker judges the hits against when the search is by an image, or None: no query
+        image, a search by a video (its image, if any, is one of several inputs the reranker cannot take
+        as one query), or a picture that cannot be made to fit the sides image rerankers take (a small one is enlarged)."""
+        if request.query_image is None or request.query_video is not None:
+            return None
+        picture = await asyncio.to_thread(media.query_picture, request.query_image, *JEV_IMAGE_SIDE)
+        return picture if picture is not None and jev_accepts("image/jpeg", picture) else None
+
+    async def _pictures(self, hits: list[SearchHit | None]) -> list[bytes | None]:
+        """The JPEG the reranker judges each image or PDF page hit by, or None for a hit judged by its text: any
+        other hit (and None), and a picture outside 280-1568 px a side (a small photo, or a long receipt shrunk
+        to fit), which image rerankers refuse, and one refused image fails the whole request. The files are
+        read in one request: one each was ~50 connections a PDF search, all at once."""
+        keys = [h.passage.media_key if h and h.passage.modality == "image" else None for h in hits]
+        data = await self._engine._file_storage.retrieve_many([k for k in keys if k])
+
+        async def judged(key: str | None) -> bytes | None:
+            if not key:
+                return None
+            picture = await asyncio.to_thread(media.judge_picture, data[key])
+            return picture if jev_accepts("image/jpeg", picture) else None
+
+        return list(await asyncio.gather(*(judged(k) for k in keys)))
+
+    def _within_budget(
+        self,
+        hits: list[SearchHit],
+        passages: dict[tuple[str, int], KnowledgePassage],
+        max_tokens: int,
+        trace: SearchTrace | None = None,
     ) -> _Budgeted:
         """The ranked hits that fit in ``max_tokens``, each text hit with the passages around it as its
         ``context``. In rank order, a text hit comes with one passage on each side (the query-time step that
@@ -2122,19 +2411,9 @@ class KnowledgeService:
         another result already holds comes back there (merged), and that result does not grow. What is
         left then widens the best results, one passage a side at a time, up to ``MAX_CONTEXT_PASSAGES``. A hit with no text of its own costs
         ``MEDIA_HIT_TOKENS`` plus its text. This replaced ``top_k`` and ``neighbors``: a caller holds a token
-        budget, and a count of hits said nothing about how much text came back."""
-        text_hits = [h for h in hits if h.passage.modality == "text"]
-        passages: dict[tuple[str, int], KnowledgePassage] = {}
-
-        async def load(ranges: list[tuple[str, int, int]]) -> None:
-            wanted = [r for r in ranges if any((r[0], i) not in passages for i in range(r[1], r[2] + 1))]
-            if not wanted:
-                return
-            found = await self.store.passage_ranges(bank_id, wanted)
-            for (document_id, _first, _last), run in found.items():
-                for p in run:
-                    passages[(document_id, p.index)] = p
-
+        budget, and a count of hits said nothing about how much text came back. ``passages`` are the ones
+        around the text hits, read with the search (``KnowledgeStore.search``, ``around``): this read them
+        itself, once for the hits and again for each widening."""
         tokens: dict[tuple[str, int], int] = {}
 
         def cost(document_id: str, index: int) -> int:
@@ -2143,7 +2422,6 @@ class KnowledgeService:
                 tokens[key] = count_tokens(passages[key].text or "") if key in passages else 0
             return tokens[key]
 
-        await load([(h.document.document_id, max(0, h.passage.index - 1), h.passage.index + 1) for h in text_hits])
         items: list[SearchResultItem] = []
         windows: list[_Window] = []
         held: dict[str, set[int]] = {}  # per document, the passages some window already returns
@@ -2197,10 +2475,6 @@ class KnowledgeService:
             ]
             if not growing:
                 break
-            await load(
-                [(w.document_id, w.first - 1, w.first - 1) for w in growing if w.grows_before and w.first > 0]
-                + [(w.document_id, w.last + 1, w.last + 1) for w in growing if w.grows_after]
-            )
             for w in growing:  # rank order: the best hits widen first
                 for side in ("before", "after"):
                     if not (w.grows_before if side == "before" else w.grows_after):
@@ -2232,6 +2506,47 @@ class KnowledgeService:
             trace.tokens_used = used
             trace.hits = [_traced(hit, items, windows) for hit in hits]
         return _Budgeted(items, used)
+
+
+def fusion_document(hit: SearchHit) -> str:
+    """What a candidate counts as its document in ``reranked_order``'s fusion: a text passage its document, any
+    other hit (a PDF page, an image, a clip) itself.
+
+    The search's document order is fused in because the reranker judges a text passage alone, with nothing to
+    tell which contract a clause every NDA has comes from; the search embedded it under its document's title.
+    A page is judged whole, from its picture, its document shown on it, as ``_titled`` gives the title to text
+    alone. Its deck's place in the search is only other pages voting: a PDF as one document put its cover
+    slide over the page asked for (ViDoRe V3 PDF pharmaceuticals, 52 slide decks: 68.8 nDCG@10, 72.2 with
+    each page its own document)."""
+    if hit.passage.modality == "text":
+        return hit.document.document_id
+    return f"{hit.document.document_id}#{hit.passage.index}"
+
+
+def _titled(hit: SearchHit, text: str) -> str:
+    """A text candidate under its document's title (``_title_hint``); alone when the name says nothing, and a
+    page or other media hit as it is (only text was measured)."""
+    title = _title_hint(hit.document) if hit.passage.modality == "text" else None
+    return f"Document: {title}\n\n{text}" if title else text
+
+
+def _judged_texts(hits: list[SearchHit], nearby: dict[tuple[str, int], KnowledgePassage]) -> list[str]:
+    """The text each hit is judged by: a text passage with the passages around it (``nearby``, read with the
+    search), grown evenly on both sides up to ``TEXT_JUDGE_TOKENS``; any other hit its own text."""
+    out = []
+    for hit in hits:
+        own = hit.passage.text or ""
+        if hit.passage.modality != "text":
+            out.append(own)
+            continue
+        document_id, index = hit.document.document_id, hit.passage.index
+        run = [
+            nearby[(document_id, i)]
+            for i in range(max(0, index - _JUDGE_SPAN), index + _JUDGE_SPAN + 1)
+            if (document_id, i) in nearby
+        ]
+        out.append(_around(run, index, TEXT_JUDGE_TOKENS) or own)
+    return out
 
 
 def _traced(hit: SearchHit, items: list[SearchResultItem], windows: list[_Window]) -> TracedHit:
@@ -2275,7 +2590,7 @@ async def documents_for_memory_bank(
     # behalf: the validator must see the caller (``internal=False``), not a background job it would
     # let through. ``sub_operation`` marks it as part of the reflect the caller is already accounted
     # for, so a metering extension does not charge these linked searches a second time.
-    caller = replace(request_context, internal=False, sub_operation=True)
+    caller = request_context.derive(internal=False, sub_operation=True)
     try:
         return await _linked_documents(engine, bank_id, linked, query, max_tokens, filters, caller)
     except Exception as exc:
@@ -2353,6 +2668,16 @@ def _sentence_vectors(text: str, title: str | None) -> list[_Embedding]:
     ]
 
 
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _is_hash(token: str) -> bool:
+    """8+ hex characters whose letters and digits alternate more than once (``0002c6eafa15...``)."""
+    return bool(re.fullmatch(r"[0-9a-fA-F]{8,}", token)) and bool(
+        re.search(r"\d[a-fA-F]+\d|[a-fA-F]\d+[a-fA-F]", token)
+    )
+
+
 def _title_hint(document: KnowledgeDocument) -> str | None:
     """The file name without its extension: the embedder's "title: ..." prompt slot. None for the name
     a text write gets when it has none (``<document_id>.md``): an id, often a UUID, is not a title. A
@@ -2364,11 +2689,16 @@ def _title_hint(document: KnowledgeDocument) -> str | None:
     if not document.filename or document.filename == f"{document.document_id}.md":
         return None
     stem = Path(document.filename).stem
+    # A hash is judged by its whole token: the letter runs inside one ("eafa" in "0002c6eafa15...") are
+    # too short to look like hex on their own, and would pass as words. A UUID's groups are shorter than
+    # a hash, so UUIDs go first. "face0001" is all hex characters but a word and a number, so a token is
+    # a hash only where its letters and digits alternate.
+    tokens = [t for t in re.split(r"[\W_]+", _UUID.sub(" ", stem)) if not _is_hash(t)]
     words = [
         w
-        for w in re.findall(r"[^\W\d_]{3,}", stem)
-        if w.lower() not in _GENERIC_NAME_WORDS
-        and not re.fullmatch(r"[0-9a-fA-F]{8,}", w)  # a hash, not "face" or "bed"
+        for token in tokens
+        for w in re.findall(r"[^\W\d_]{3,}", token)
+        if w.lower() not in _GENERIC_NAME_WORDS and not re.fullmatch(r"[0-9a-fA-F]{8,}", w)  # "deadbeefcafe"
     ]
     if not words:
         return None
@@ -2408,6 +2738,20 @@ def _close_drafts(drafts: Iterator[media.PassageDraft]) -> None:
     close = getattr(drafts, "close", None)  # generators release the PDF / media they hold
     if close is not None:
         close()
+
+
+def _deleting(path: str, drafts: Iterator[media.PassageDraft]) -> Iterator[media.PassageDraft]:
+    """``drafts``, then ``path`` deleted: when they run out, fail, or are closed part-way."""
+    try:
+        yield from drafts
+    finally:
+        _close_drafts(drafts)
+        _unlink(path)
+
+
+def _unlink(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
 
 
 def _next_draft(drafts: Iterator[media.PassageDraft]) -> media.PassageDraft | None:

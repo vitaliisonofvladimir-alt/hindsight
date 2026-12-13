@@ -36,6 +36,7 @@ from hindsight_api.engine.aiohttp_session import LoopLocalSession, UpstreamHTTPE
 from hindsight_api.engine.cache_affinity import cache_affinity_id
 from hindsight_api.engine.llm_interface import (
     LLMInterface,
+    ProviderContentPolicyError,
     ProviderRateLimitResetError,
     ProviderUnavailableError,
     merge_extra_body,
@@ -45,11 +46,13 @@ from hindsight_api.engine.llm_transport import build_aiohttp_timeout
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
 from hindsight_api.engine.providers.openai_responses_llm import _reply_message_index, _to_responses_content
+from hindsight_api.engine.providers.tools_via_schema import with_schema_on_turn
 from hindsight_api.engine.response_models import TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
 
+from ..llm_wrapper import validate_reply
 from ..response_models import LLMCallResult
 from .codex_auth import (
     _CODEX_CLIENT_ID,
@@ -223,6 +226,37 @@ def _raise_on_sse_failure(event_type: str | None, data: Any) -> None:
     code = error.get("code") if isinstance(error, dict) else None
     message = error.get("message") if isinstance(error, dict) else None
     raise CodexStreamError(f"Codex backend failed the response ({event_type}): {code}: {message or data}")
+
+
+class _IncompleteDetails(BaseModel):
+    reason: str | None = None
+
+
+class _IncompleteResponse(BaseModel):
+    incomplete_details: _IncompleteDetails | None = None
+
+
+class _IncompleteEvent(BaseModel):
+    """The ``response.incomplete`` event a stream that stopped early ends with."""
+
+    response: _IncompleteResponse | None = None
+
+
+def _raise_on_content_filter(event_type: str | None, data: Any) -> None:
+    """Raise :class:`ProviderContentPolicyError` for a reply the content filter stopped.
+
+    A block is permanent, like the other providers' refusals, so the worker fails the
+    operation once instead of replaying it through the retry schedule (#6503).
+    """
+    if event_type != "response.incomplete":
+        return
+    try:
+        event = _IncompleteEvent.model_validate(data)
+    except ValidationError:
+        return
+    details = event.response.incomplete_details if event.response else None
+    if details is not None and details.reason == "content_filter":
+        raise ProviderContentPolicyError("Codex blocked the request (reason=content_filter); not retrying")
 
 
 class _InputTokensDetails(BaseModel):
@@ -611,8 +645,12 @@ class CodexLLM(LLMInterface):
         if response_format is not None and hasattr(response_format, "model_json_schema"):
             schema = strict_json_schema(response_format) if strict_schema else provider_json_schema(response_format)
             if not strict_schema:
-                schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
-                system_instruction += schema_msg
+                schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
+                on_turn = with_schema_on_turn(user_messages, schema_msg)
+                if on_turn is not None:
+                    user_messages = on_turn
+                else:
+                    system_instruction += schema_msg
 
         # Build Codex request payload
         payload = {
@@ -717,7 +755,7 @@ class CodexLLM(LLMInterface):
                     if skip_validation:
                         result = json_data
                     else:
-                        result = response_format.model_validate(json_data)
+                        result = validate_reply(response_format, json_data)
                 else:
                     result = content
 
@@ -967,6 +1005,7 @@ class CodexLLM(LLMInterface):
                 try:
                     data = json.loads(data_str)
                     _raise_on_sse_failure(event_type, data)
+                    _raise_on_content_filter(event_type, data)
                     usage = _usage_from_completed_event(event_type, data) or usage
 
                     if (

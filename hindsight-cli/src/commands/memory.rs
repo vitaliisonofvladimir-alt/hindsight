@@ -288,6 +288,31 @@ pub fn get(
     }
 }
 
+/// Get several memory units by ID in one request
+pub fn get_many(
+    client: &ApiClient,
+    bank_id: &str,
+    ids: &[String],
+    output_format: OutputFormat,
+) -> Result<()> {
+    let response = client.get_memories(bank_id, ids)?;
+    if output_format != OutputFormat::Pretty {
+        return output::print_output(&response, output_format);
+    }
+    ui::print_section_header(&format!("Memories: {} found", response.items.len()));
+    // In the order asked for, not the map's order.
+    for id in ids {
+        if let Some(unit) = response.items.get(id) {
+            println!("  {} {}", ui::dim(&unit.id), unit.text);
+        }
+    }
+    if !response.missing.is_empty() {
+        println!();
+        println!("  {} {}", ui::dim("Missing:"), response.missing.join(", "));
+    }
+    Ok(())
+}
+
 // Helper function to check if a file is supported by the file converter (markitdown)
 fn is_supported_file(path: &std::path::Path) -> bool {
     const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -566,7 +591,7 @@ pub fn retain(
 /// Document id for a file: its path relative to the current dir (as given when
 /// outside it), with every character that is not a letter, digit, `.`, `-` or
 /// `_` replaced by `_`. `notes/a/README.md` -> `notes_a_README.md`.
-fn document_id_for_path(path: &Path) -> String {
+pub(crate) fn document_id_for_path(path: &Path) -> String {
     let full = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cwd = std::env::current_dir()
         .and_then(fs::canonicalize)

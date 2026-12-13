@@ -2,7 +2,7 @@
 LiteLLM LLM provider for universal model support.
 
 This provider enables using 100+ LLM providers via the LiteLLM SDK, including:
-- AWS Bedrock (bedrock/anthropic.claude-3-5-sonnet-...)
+- AWS Bedrock (bedrock/us.anthropic.claude-haiku-5-5)
 - Azure OpenAI (azure/gpt-4o)
 - Together AI (together_ai/meta-llama/...)
 - Any other LiteLLM-supported provider
@@ -24,9 +24,10 @@ from hindsight_api.config import get_config
 from hindsight_api.engine.llm_interface import (
     LLMInterface,
     OutputTooLongError,
+    ProviderContentPolicyError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.llm_wrapper import parse_llm_json
+from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_llm import (
     ProviderResponseError,
@@ -36,7 +37,7 @@ from hindsight_api.engine.providers.openai_compatible_llm import (
     record_retried_attempt,
     visible_token_usage,
 )
-from hindsight_api.engine.providers.tools_via_schema import native_call_reply
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply, with_schema_on_turn
 from hindsight_api.engine.remote_retry import is_transient_remote_error, jittered_backoff
 from hindsight_api.engine.response_models import TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
@@ -119,6 +120,19 @@ def _is_retryable(exc: BaseException) -> bool:
     return is_transient_remote_error(exc)
 
 
+def _with_cached_system(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with the system prompt marked for Claude's prompt cache.
+
+    The system prompt (with any prompt-injected schema) is the prefix every call of a scope
+    shares, as ``anthropic_llm`` marks it. Below the model's minimum cacheable length a marker
+    is ignored at no cost. A copy: the list is the caller's.
+    """
+    if not messages or messages[0].get("role") != "system" or not isinstance(messages[0].get("content"), str):
+        return messages
+    system = {"type": "text", "text": messages[0]["content"], "cache_control": {"type": "ephemeral"}}
+    return [{**messages[0], "content": [system]}, *messages[1:]]
+
+
 class LiteLLMLLM(LLMInterface):
     """
     LLM provider using the LiteLLM SDK for universal model support.
@@ -127,7 +141,7 @@ class LiteLLMLLM(LLMInterface):
     Azure OpenAI, Together AI, Fireworks AI, and more.
 
     Model names follow LiteLLM conventions with provider prefixes:
-    - bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0
+    - bedrock/us.anthropic.claude-haiku-5-5
     - azure/gpt-4o
     - together_ai/meta-llama/Llama-3-70b-chat-hf
     - fireworks_ai/accounts/fireworks/models/llama-v3p1-70b-instruct
@@ -302,6 +316,17 @@ class LiteLLMLLM(LLMInterface):
         """Issue a chat completion. Subclasses override to route via ``litellm.Router``."""
         return await self._litellm.acompletion(**kwargs)
 
+    def caches_marked_prefix(self) -> bool:
+        """A Claude model (Bedrock, Vertex, Anthropic) caches up to a ``cache_control`` part,
+        which LiteLLM turns into the provider's own marker (a Bedrock ``cachePoint``).
+
+        ``HINDSIGHT_API_LLM_LITELLM_PROMPT_CACHE`` overrides the name check both ways: a Claude model
+        behind an ARN or a proxy alias has no "claude" in its name."""
+        override = get_config().llm_litellm_prompt_cache
+        if override is not None:
+            return override
+        return "claude" in self.model.lower()
+
     def _resolve_completion_model(self, response: Any) -> str:
         """
         Return the model name to record in metrics/tracing.
@@ -338,11 +363,14 @@ class LiteLLMLLM(LLMInterface):
                 # #3300) gets the schema in the prompt; the reply is parsed below as usual.
                 schema_msg = (
                     f"\n\nYou must respond with valid JSON matching this schema:\n"
-                    f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
                 )
                 # A copy: the list is the caller's.
                 messages_in = call_kwargs["messages"] = list(call_kwargs["messages"])
-                if (
+                on_turn = with_schema_on_turn(messages_in, schema_msg)
+                if on_turn is not None:
+                    call_kwargs["messages"] = on_turn
+                elif (
                     messages_in
                     and messages_in[0].get("role") == "system"
                     and isinstance(messages_in[0].get("content"), str)
@@ -359,6 +387,9 @@ class LiteLLMLLM(LLMInterface):
                         "strict": strict_schema,
                     },
                 }
+
+        if self.caches_marked_prefix():
+            call_kwargs["messages"] = _with_cached_system(call_kwargs["messages"])
 
         last_exception = None
         # Kept outside the try so the final invalid-JSON log can name it (#5443).
@@ -385,6 +416,13 @@ class LiteLLMLLM(LLMInterface):
                 finish_reason = choice.finish_reason
                 model_name = self._resolve_completion_model(response)
 
+                # A content block is permanent: fail once, don't retry (#6503).
+                if finish_reason == "content_filter" and not content:
+                    raise ProviderContentPolicyError(
+                        f"LiteLLM provider blocked the request ({self.provider}/{self.model}, scope={scope}, "
+                        "finish_reason=content_filter); not retrying"
+                    )
+
                 # Check for length-limited output
                 if finish_reason == "length":
                     raise OutputTooLongError("LiteLLM response was truncated due to token limit")
@@ -408,7 +446,7 @@ class LiteLLMLLM(LLMInterface):
                     if skip_validation:
                         result = json_data
                     else:
-                        result = response_format.model_validate(json_data)
+                        result = validate_reply(response_format, json_data)
                 else:
                     result = content
 
@@ -470,7 +508,7 @@ class LiteLLMLLM(LLMInterface):
                 )
                 return LLMCallResult(content=result, usage=token_usage)
 
-            except OutputTooLongError:
+            except (OutputTooLongError, ProviderContentPolicyError):
                 raise
 
             except json.JSONDecodeError as e:

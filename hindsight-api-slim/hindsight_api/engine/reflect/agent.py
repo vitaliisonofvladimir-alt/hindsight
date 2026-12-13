@@ -15,6 +15,7 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone, tzinfo
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
 from ...cancellation import OperationCancelledError
@@ -360,8 +361,9 @@ async def _generate_structured_output(
 
         DynamicModel = _model_for(response_schema, "StructuredResponse")
 
-        # Include the full schema in the prompt for better LLM guidance
-        schema_str = json.dumps(response_schema, indent=2, ensure_ascii=False)
+        # Include the full schema in the prompt for better LLM guidance. Compact, like the
+        # providers' prompt-injected schemas: indentation only adds tokens (#6427).
+        schema_str = json.dumps(response_schema, separators=(",", ":"), ensure_ascii=False)
 
         # Build field descriptions for the prompt
         field_descriptions = []
@@ -482,6 +484,10 @@ def _is_context_overflow_error(exc: Exception) -> bool:
             "resource_exhausted",
             "input is too long",
             "too many tokens",
+            # Ollama: "the prompt is longer than the context length currently available..." (#7260)
+            "longer than the context length",
+            # llama.cpp server: "the request exceeds the available context size..."
+            "exceeds the available context size",
         )
     )
 
@@ -541,19 +547,26 @@ async def run_reflect_agent(
     best-effort and never allowed to fail a reflect.
     """
     reflect_id = reflect_id or f"{bank_id[:8]}-{int(time.time() * 1000) % 100000}"  # noqa: TID251
-    return await _run_reflect_agent_inner(
-        llm_config,
-        bank_id,
-        query,
-        bank_profile,
-        search_mental_models_fn,
-        read_mental_models_fn,
-        search_observations_fn,
-        recall_fn,
-        expand_fn,
-        reflect_id=reflect_id,
-        **kwargs,
-    )
+    on_interrupt: list[Callable[[], None]] = []
+    try:
+        return await _run_reflect_agent_inner(
+            llm_config,
+            bank_id,
+            query,
+            bank_profile,
+            search_mental_models_fn,
+            read_mental_models_fn,
+            search_observations_fn,
+            recall_fn,
+            expand_fn,
+            reflect_id=reflect_id,
+            on_interrupt=on_interrupt,
+            **kwargs,
+        )
+    except (asyncio.CancelledError, OperationCancelledError):
+        for log in on_interrupt:
+            log()
+        raise
 
 
 async def _run_reflect_agent_inner(
@@ -579,12 +592,15 @@ async def _run_reflect_agent_inner(
     llm_output_language: str | None = None,
     cancel_check: Callable[[], None] | None = None,
     store_document_text: bool = True,
+    observations_show_source_facts: bool = False,
     answer_as_document: bool = False,
     tool_token_limits: ReflectToolTokenLimits | None = None,
     evidence_is_sufficient_fn: EvidenceIsSufficient | None = None,
     prune_evidence_fn: Callable[[str, list[str]], Awaitable[list[bool]]] | None = None,
     *,
     reflect_id: str,
+    tz: tzinfo = timezone.utc,
+    on_interrupt: list[Callable[[], None]] | None = None,
 ) -> ReflectAgentResult:
     """
     Execute the reflect agent loop.
@@ -606,7 +622,9 @@ async def _run_reflect_agent_inner(
         expand_fn: Tool callback for expand (memory_ids, depth) -> result
         context: Optional additional context
         max_iterations: Maximum number of iterations before forcing response
-        max_tokens: Desired *visible* length of the final answer. Communicated to
+        max_tokens: Visible-length bound of the final answer: the length a page
+            aims for (``answer_as_document``), a ceiling for a reflect answer
+            (#7307). Communicated to
             the model as a soft directive and enforced by the post-hoc rewrite --
             NOT passed as the provider's ``max_completion_tokens``, which on
             thinking models is consumed by reasoning tokens and would truncate the
@@ -631,7 +649,7 @@ async def _run_reflect_agent_inner(
     decision_orchestrated = evidence_is_sufficient_fn is not None
 
     # Transport-level output cap for the synthesis calls. Decoupled from
-    # ``max_tokens`` (a page-length target enforced via prompt + rewrite): None by
+    # ``max_tokens`` (a visible-length bound enforced via prompt + rewrite): None by
     # default so reasoning models run to a natural stop instead of truncating the
     # visible page mid-word (#3365). An operator can set a hard cost ceiling via
     # HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS.
@@ -652,9 +670,13 @@ async def _run_reflect_agent_inner(
     directive_rules = _extract_directive_rules(directives) if directives else None
 
     # Get tools for this agent (with directive compliance field if directives exist).
-    # The expand tool only reads back raw source text (chunks/documents), so it is
-    # useless and excluded when document text storage is disabled (per bank).
-    include_expand = store_document_text
+    # The expand tool reads the chunk or document behind a fact. Only recall's facts and the
+    # source facts an observation search can attach have one: an observation has no chunk or
+    # document, so expanding it hands back the observation already shown (#7257). It is also
+    # useless when the bank stores no document text.
+    include_expand = store_document_text and (
+        include_recall or (include_observations and observations_show_source_facts)
+    )
     # The closing step writes the answer unless a decision model takes the free turn's done
     # as-is (see the done handling below). Then a free turn only has to say "enough", and
     # the cheap way to say it is answer_ready (one bool), not an answer that is discarded.
@@ -694,6 +716,8 @@ async def _run_reflect_agent_inner(
         directives=directives,
         has_mental_models=has_mental_models,
         include_observations=include_observations,
+        include_recall=include_recall,
+        include_expand=include_expand,
         budget=budget,
         answer_as_document=answer_as_document,
         llm_output_language=llm_output_language,
@@ -701,11 +725,14 @@ async def _run_reflect_agent_inner(
     )
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": build_agent_user_prompt(query, llm_output_language, bank_profile.get("mission"))},
+        {
+            "role": "user",
+            "content": build_agent_user_prompt(query, llm_output_language, bank_profile.get("mission"), tz),
+        },
     ]
     # What the model reads of each tool result, and the alias table that maps the
     # short ids it writes back to real ones — see presentation.py.
-    presenter = ToolResultPresenter()
+    presenter = ToolResultPresenter(tz)
     # A UUID the caller wrote (in the question, a directive, the mission) is one
     # the answer may repeat.
     for message in messages:
@@ -765,7 +792,7 @@ async def _run_reflect_agent_inner(
             thoughts_tokens=total_thoughts_tokens,
         )
 
-    def _log_completion(answer: str, iterations: int, forced: bool = False):
+    def _log_completion(answer: str, iterations: int, mode: str = "done"):
         elapsed_ms = int((time.perf_counter() - start_time) * 1000)
         tools_summary = (
             ", ".join(
@@ -788,7 +815,6 @@ async def _run_reflect_agent_inner(
         other_ms = elapsed_ms - total_llm_ms - total_tools_ms
 
         answer_preview = answer[:100] + "..." if len(answer) > 100 else answer
-        mode = "forced" if forced else "done"
         logger.info(
             f"[REFLECT {reflect_id}] {mode} | "
             f"query='{query[:50]}...' | "
@@ -799,6 +825,17 @@ async def _run_reflect_agent_inner(
             f"tokens=in:{total_input_tokens},out:{total_output_tokens} | "
             f"answer='{answer_preview}' | "
             f"total={elapsed_ms}ms"
+        )
+
+    if on_interrupt is not None:
+        # A wall-clock timeout or a cancel ends the run at whatever await it is in; the
+        # trace so far is what says where the time went (#7310).
+        on_interrupt.append(
+            lambda: _log_completion(
+                "",
+                sum(c["scope"].startswith("agent_") and not c["scope"].endswith("_err") for c in llm_trace),
+                mode="interrupted",
+            )
         )
 
     async def _tracked_llm_call(
@@ -922,12 +959,19 @@ async def _run_reflect_agent_inner(
                 ],
                 tools=_with_cited_handles(tools, presenter),
                 # The handle limits hold the reply only; the prompt declares what every loop
-                # turn declared, so this call rides the prefix the provider already holds.
+                # turn declared, so this call rides the prefix the provider already holds. On a
+                # provider that shares one reply shape across turns (Claude, see
+                # ``LLMProvider.call_with_tools``) the limits are not enforced, and an invented
+                # handle is dropped by ``_cited_ids`` instead.
                 declared_tools=tools,
                 scope="reflect",
                 tool_choice=LLMToolChoice.named("done"),
                 temperature=get_config().llm_temperature_reflect,
+                strict_schema=get_config().llm_strict_schema_reflect_tool_turns,
                 max_completion_tokens=synthesis_max_completion_tokens,
+                # On a fallback chain, a closing reply that holds no readable answer goes
+                # to the next member before the re-asks below spend this one again (#7313).
+                accept_reply=lambda reply: _closing_done_usable(reply, answer_as_document),
             )
         except OperationCancelledError:
             raise
@@ -987,6 +1031,14 @@ async def _run_reflect_agent_inner(
                     # so a payload that never parsed is not swapped for an answer
                     # written by another prompt without the run saying so.
                     raise DocumentSectionsInvalidError(["(closing done): the model would not re-emit the document"])
+                if reply is not None:
+                    # A reply that names no ``done`` is thrown away and the answer written again,
+                    # which used to show only as a ``final`` step in the timings (#6956). A failed
+                    # call logs its own reason, and no request (nothing cached to ride) is normal.
+                    logger.warning(
+                        f"[REFLECT {reflect_id}] closing done reply named no done call; "
+                        "answering through the standalone synthesis prompt"
+                    )
                 return await _forced_final_synthesis(iterations_completed)
             try:
                 return await _process_done_tool(
@@ -1009,6 +1061,7 @@ async def _run_reflect_agent_inner(
                     max_tokens=max_tokens,
                     presenter=presenter,
                     finish_reason=reply.finish_reason,
+                    query=query,
                 )
             except DocumentSectionsInvalidError as exc:
                 # Re-ask on the same prefix with the field errors attached, the
@@ -1034,7 +1087,7 @@ async def _run_reflect_agent_inner(
         hundreds of citations the synthesis model never saw (#3122).
         """
         nonlocal total_input_tokens, total_output_tokens, total_cached_tokens, total_thoughts_tokens
-        final_system = build_final_system_prompt(bank_profile.get("mission"), llm_output_language, directives)
+        final_system = build_final_system_prompt(bank_profile.get("mission"), llm_output_language, directives, tz)
         chunks = split_context_history(context_history, max_context_tokens)
         # Every call below uses the transport-level cap, never the caller's
         # max_tokens: that is a visible-length target carried as a prompt
@@ -1052,6 +1105,7 @@ async def _run_reflect_agent_inner(
                 max_context_tokens=max_context_tokens,
                 max_tokens=max_tokens,
                 llm_output_language=llm_output_language,
+                as_document=answer_as_document,
             )
             answer = await _tracked_llm_call(
                 prompt, "final", final_system, synthesis_max_completion_tokens, pictures=knowledge_pictures
@@ -1083,6 +1137,7 @@ async def _run_reflect_agent_inner(
                 context,
                 max_tokens=max_tokens,
                 llm_output_language=llm_output_language,
+                as_document=answer_as_document,
             )
             answer = await _tracked_llm_call(
                 prompt, "final", final_system, synthesis_max_completion_tokens, pictures=knowledge_pictures
@@ -1102,7 +1157,7 @@ async def _run_reflect_agent_inner(
         # Enforce the visible-length budget before anything derives from the answer,
         # so structured output is built from the capped text — same order as the
         # done path.
-        rewrite = await _rewrite_to_length_budget(answer, None, max_tokens, llm_config)
+        rewrite = await _rewrite_to_length_budget(answer, None, max_tokens, llm_config, question=query)
         if rewrite.applied:
             answer = rewrite.markdown
             total_input_tokens += rewrite.input_tokens
@@ -1132,7 +1187,7 @@ async def _run_reflect_agent_inner(
             total_cached_tokens += struct.cached_tokens
             total_thoughts_tokens += struct.thoughts_tokens
 
-        _log_completion(answer, iterations_completed, forced=True)
+        _log_completion(answer, iterations_completed, mode="forced")
         return ReflectAgentResult(
             text=answer,
             structured_output=structured_output,
@@ -1188,7 +1243,7 @@ async def _run_reflect_agent_inner(
         # prefer ("decisions, never the current implementation"), and pruning on the short query
         # kept the later commit that undid a decision as readily as the decision (sde-bench
         # dedupe-history), so the answer reported the decision as superseded.
-        pruned = await _prune_round(query, tool_results, prune_evidence_fn, reflect_id)
+        pruned = await _prune_round(query, tool_results, prune_evidence_fn, reflect_id, tz)
         _record_llm({"scope": "decision_prune", "duration_ms": int((time.perf_counter() - prune_start) * 1000)})
         return pruned
 
@@ -1196,6 +1251,14 @@ async def _run_reflect_agent_inner(
     # just landed was a parallel round (all layers at once, pruned) that the decision model judges.
     pages_answered = False
     round_landed = False
+    # Every page, observation, fact and chunk a parallel round has already returned, so a later
+    # round carries only what is new; and whether the round that just landed brought nothing new.
+    # Follow-up rounds re-ran every layer and got the same pages back (~55k characters a round),
+    # and nothing stopped a run whose searches kept finding what it already had (#6555).
+    shown_evidence: set[tuple[str, str]] = set()
+    round_found_nothing_new = False
+    # Where the newest round's messages start, so the sufficiency check reads them first.
+    round_message_start = 0
     decision_model_failed = False
     # After the first "not enough" verdict the next turn must search (see the tool choice below);
     # set by the verdict, spent by that turn.
@@ -1230,7 +1293,6 @@ async def _run_reflect_agent_inner(
             finish_reason="tool_calls",
         )
 
-    consecutive_errors = 0
     # When a forced ``search_mental_models`` returns fresh, usable models on a
     # low/mid-budget call, we stop forcing the lower retrieval layers for the
     # rest of the run and let the agent answer (or retrieve deeper itself)
@@ -1280,7 +1342,18 @@ async def _run_reflect_agent_inner(
             return await _finish(iteration)
         if round_landed and evidence_is_sufficient_fn is not None and not decision_model_failed:
             round_landed = False
-            evidence = "\n\n".join(m["content"] for m in messages if m.get("role") == "tool")
+            if round_found_nothing_new:
+                # Judging the same evidence again gives the same verdict: only the cap would end it.
+                logger.info(f"[REFLECT {reflect_id}] Decision-orchestrated: the follow-up round found nothing new.")
+                return await _finish(iteration)
+            # The newest round first: the check reads the head of what it is given when the evidence
+            # outgrows its window, and with the rounds in order a follow-up round sat past the cut, so
+            # it never changed the verdict and the loop ran to its cap (#6555).
+            evidence = "\n\n".join(
+                m["content"]
+                for m in messages[round_message_start:] + messages[:round_message_start]
+                if m.get("role") == "tool"
+            )
             if await _decision_says_sufficient(evidence, "decision_sufficiency", knowledge_pictures):
                 logger.info(f"[REFLECT {reflect_id}] Decision-orchestrated: the first retrieval answers the question.")
                 return await _finish(iteration)
@@ -1402,81 +1475,90 @@ async def _run_reflect_agent_inner(
             parallel_round = True
             forced_steps_done = len(forced_sequence) - 1  # the increment below completes the sequence
         else:
-            # Time spent waiting on LLM concurrency permits is collected separately so a
-            # long `agent_N` entry can be read as "the provider was slow" and nothing
-            # else -- see llm_trace.set_queue_wait_sink (#3881).
-            queue_wait = LLMQueueWait()
-            queue_token = set_queue_wait_sink(queue_wait)
-            try:
-                ct_kwargs: dict[str, Any] = dict(
-                    messages=messages,
-                    tools=loop_tools,
-                    declared_tools=tools,
-                    scope="reflect_tool_call",
-                    tool_choice=iter_tool_choice,
-                    temperature=get_config().llm_temperature_reflect,
-                    # The uncapped-by-default ceiling the synthesis calls use, since a free
-                    # turn's done can carry the answer: left unset this fell through to the
-                    # provider's own default, which on Anthropic truncated long ``done``
-                    # payloads before the answer field was written (#4437). With none
-                    # configured and a closing step, 1024 (see its definition).
-                    max_completion_tokens=loop_turn_max_completion_tokens,
-                )
-                result = await llm_config.call_with_tools(**ct_kwargs)
-                llm_duration = int((time.perf_counter() - llm_start) * 1000)
-                queued_ms = int(queue_wait.seconds * 1000)
-                consecutive_errors = 0
-                total_input_tokens += result.input_tokens
-                total_output_tokens += result.output_tokens
-                total_cached_tokens += getattr(result, "cached_tokens", 0) or 0
-                total_thoughts_tokens += getattr(result, "thoughts_tokens", 0) or 0
-                _record_llm(
-                    {
-                        "scope": f"agent_{iteration + 1}",
-                        "duration_ms": llm_duration,
-                        "queued_ms": queued_ms,
-                        "input_tokens": result.input_tokens,
-                        "output_tokens": result.output_tokens,
-                    }
-                )
-
-            except OperationCancelledError:
-                # A cancellation is not a provider failure: never retried, never
-                # synthesized around, and it must reach the HTTP layer as itself so a
-                # client disconnect stays a 499 (issue #2122).
-                raise
-            except Exception as e:
-                err_duration = int((time.perf_counter() - llm_start) * 1000)
-                queued_ms = int(queue_wait.seconds * 1000)
-                consecutive_errors += 1
-                logger.warning(
-                    f"[REFLECT {reflect_id}] LLM error on iteration {iteration + 1}: {describe_llm_error(e)} "
-                    f"({err_duration}ms, {queued_ms}ms queued)"
-                )
-                _record_llm(
-                    {"scope": f"agent_{iteration + 1}_err", "duration_ms": err_duration, "queued_ms": queued_ms}
-                )
-                # Context overflow errors must never be retried — retrying would only make them worse.
-                # Skip straight to final synthesis with whatever evidence we have: the
-                # prompt was too big for the model, which is a budgeting problem, not a
-                # broken dependency, and the evidence gathered so far is intact.
-                if _is_context_overflow_error(e):
-                    logger.warning(
-                        f"[REFLECT {reflect_id}] Context window exceeded on iteration {iteration + 1}, "
-                        "forcing final synthesis from gathered evidence."
+            # The turn is retried in place, so a failed call does not use up one of the
+            # run's iterations: under a rate limit, moving on to the next iteration left
+            # the run one search short with nothing to say so (#6674).
+            consecutive_errors = 0
+            while True:
+                if consecutive_errors:
+                    llm_start = time.perf_counter()
+                # Time spent waiting on LLM concurrency permits is collected separately so a
+                # long `agent_N` entry can be read as "the provider was slow" and nothing
+                # else -- see llm_trace.set_queue_wait_sink (#3881).
+                queue_wait = LLMQueueWait()
+                queue_token = set_queue_wait_sink(queue_wait)
+                try:
+                    ct_kwargs: dict[str, Any] = dict(
+                        messages=messages,
+                        tools=loop_tools,
+                        declared_tools=tools,
+                        scope="reflect_tool_call",
+                        tool_choice=iter_tool_choice,
+                        temperature=get_config().llm_temperature_reflect,
+                        strict_schema=get_config().llm_strict_schema_reflect_tool_turns,
+                        # The uncapped-by-default ceiling the synthesis calls use, since a free
+                        # turn's done can carry the answer: left unset this fell through to the
+                        # provider's own default, which on Anthropic truncated long ``done``
+                        # payloads before the answer field was written (#4437). With none
+                        # configured and a closing step, 1024 (see its definition).
+                        max_completion_tokens=loop_turn_max_completion_tokens,
                     )
-                    return await _forced_final_synthesis(iteration + 1)
-                # Any other error: retry (capped, so a persistently failing provider does
-                # not hang the run), then give up. Synthesizing an answer here instead
-                # would be built on an evidence set the failed turn never finished
-                # gathering, and callers cannot tell that from a complete one (#2894).
-                # The provider's own retries (429/5xx) already ran inside the call.
-                if iteration < max_iterations - 1 and consecutive_errors < 2:
-                    continue
-                raise
+                    result = await llm_config.call_with_tools(**ct_kwargs)
+                    llm_duration = int((time.perf_counter() - llm_start) * 1000)
+                    queued_ms = int(queue_wait.seconds * 1000)
+                    total_input_tokens += result.input_tokens
+                    total_output_tokens += result.output_tokens
+                    total_cached_tokens += getattr(result, "cached_tokens", 0) or 0
+                    total_thoughts_tokens += getattr(result, "thoughts_tokens", 0) or 0
+                    _record_llm(
+                        {
+                            "scope": f"agent_{iteration + 1}",
+                            "duration_ms": llm_duration,
+                            "queued_ms": queued_ms,
+                            "input_tokens": result.input_tokens,
+                            "output_tokens": result.output_tokens,
+                        }
+                    )
+                    break
 
-            finally:
-                reset_queue_wait_sink(queue_token)
+                except OperationCancelledError:
+                    # A cancellation is not a provider failure: never retried, never
+                    # synthesized around, and it must reach the HTTP layer as itself so a
+                    # client disconnect stays a 499 (issue #2122).
+                    raise
+                except Exception as e:
+                    err_duration = int((time.perf_counter() - llm_start) * 1000)
+                    queued_ms = int(queue_wait.seconds * 1000)
+                    consecutive_errors += 1
+                    logger.warning(
+                        f"[REFLECT {reflect_id}] LLM error on iteration {iteration + 1}: {describe_llm_error(e)} "
+                        f"({err_duration}ms, {queued_ms}ms queued)"
+                    )
+                    _record_llm(
+                        {"scope": f"agent_{iteration + 1}_err", "duration_ms": err_duration, "queued_ms": queued_ms}
+                    )
+                    # Context overflow errors must never be retried — retrying would only make them worse.
+                    # Skip straight to final synthesis with whatever evidence we have: the
+                    # prompt was too big for the model, which is a budgeting problem, not a
+                    # broken dependency, and the evidence gathered so far is intact.
+                    if _is_context_overflow_error(e):
+                        logger.warning(
+                            f"[REFLECT {reflect_id}] Context window exceeded on iteration {iteration + 1}, "
+                            "forcing final synthesis from gathered evidence."
+                        )
+                        return await _forced_final_synthesis(iteration + 1)
+                    # Any other error: retry once, then give up. Synthesizing an answer here
+                    # instead would be built on an evidence set the failed turn never finished
+                    # gathering, and callers cannot tell that from a complete one (#2894).
+                    # The provider's own retries (429/5xx) already ran inside the call.
+                    if consecutive_errors < 2:
+                        if cancel_check is not None:
+                            cancel_check()
+                        continue
+                    raise
+
+                finally:
+                    reset_queue_wait_sink(queue_token)
 
         # No tool calls this turn.
         if not result.tool_calls:
@@ -1607,6 +1689,7 @@ async def _run_reflect_agent_inner(
                         max_tokens=max_tokens,
                         presenter=presenter,
                         finish_reason=result.finish_reason,
+                        query=query,
                     )
                 except DocumentSectionsInvalidError as exc:
                     # The document did not match the declared shape: hand the per-field errors
@@ -1678,6 +1761,7 @@ async def _run_reflect_agent_inner(
             # Wire ids are deduped once, up front, and reused for the tool_result
             # messages below so the two stay one-to-one -- see _unique_tool_call_ids.
             wire_tool_call_ids = _unique_tool_call_ids(other_tools, emitted_wire_ids)
+            round_message_start = len(messages)
             messages.append(
                 {
                     "role": "assistant",
@@ -1747,6 +1831,13 @@ async def _run_reflect_agent_inner(
             # Out before the pruning, the presenter and the trace read the outputs: none of them
             # can use an image, and the trace would store every one of them as base64.
             round_pictures = _pop_knowledge_pictures(tool_results)
+            if parallel_round:
+                # Recorded before the pruning: an item the decision model pruned as irrelevant is not
+                # shown again when a later search finds it, since it would be judged the same way and
+                # only cost another prune.
+                already_shown = len(shown_evidence)
+                tool_results = _drop_shown_evidence(other_tools, tool_results, shown_evidence)
+                round_found_nothing_new = iteration > 0 and len(shown_evidence) == already_shown
 
             if (
                 decision_orchestrated
@@ -1987,6 +2078,39 @@ def _fresh_usable_pages(tool_calls: list["LLMToolCall"], tool_results: list[Any]
     return None
 
 
+_EVIDENCE_LISTS = ("mental_models", "observations", "memories")
+_ROUND_TOOLS = ("search_mental_models", "search_observations", "recall")
+
+
+def _drop_shown_evidence(
+    tool_calls: list["LLMToolCall"], tool_results: list[Any], shown: set[tuple[str, str]]
+) -> list[Any]:
+    """The round's search results without the items an earlier round returned; adds the rest to ``shown``.
+
+    Only the round's own searches: a ``read_mental_models`` or ``expand`` the LLM asked for in the
+    same turn is a deliberate re-read and passes untouched.
+    """
+    out: list[Any] = []
+    for tc, result in zip(tool_calls, tool_results):
+        if _normalize_tool_name(tc.name) not in _ROUND_TOOLS or not isinstance(result, tuple):
+            out.append(result)
+            continue
+        data = dict(result[0]) if isinstance(result[0], dict) else result[0]
+        if not isinstance(data, dict) or "error" in data:
+            out.append(result)
+            continue
+        for key in _EVIDENCE_LISTS:
+            if isinstance(data.get(key), list):
+                fresh = [i for i in data[key] if not (isinstance(i, dict) and (key, str(i.get("id"))) in shown)]
+                shown.update((key, str(i["id"])) for i in fresh if isinstance(i, dict) and "id" in i)
+                data[key] = fresh
+        if isinstance(data.get("chunks"), dict):
+            data["chunks"] = {cid: c for cid, c in data["chunks"].items() if ("chunks", str(cid)) not in shown}
+            shown.update(("chunks", str(cid)) for cid in data["chunks"])
+        out.append((data, *result[1:]))
+    return out
+
+
 def _hide_lower_layers(tool_calls: list["LLMToolCall"], tool_results: list[Any]) -> list[Any]:
     """Replace the observation and recall results with empty ones."""
     empty = {"search_observations": {"observations": []}, "recall": {"memories": []}}
@@ -1998,13 +2122,34 @@ def _hide_lower_layers(tool_calls: list["LLMToolCall"], tool_results: list[Any])
     ]
 
 
-def _evidence_line(item: dict[str, Any]) -> str:
+def _short_date(value: Any, tz: tzinfo = timezone.utc) -> str | None:
+    """A date as the decision model reads it: the day, plus ``HH:MM`` unless the time is a day's edge.
+
+    In the bank's zone, like everything else reflect shows (#6441).
+
+    A full ISO timestamp costs ~19 tokens; when the rank's finals cut every candidate to a few
+    dozen, a dated fact kept little but its dates and lost to undated ones (#6659).
+    """
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return str(value)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(tz)
+    day = moment.date().isoformat()
+    edge = (moment.hour, moment.minute) in ((0, 0), (23, 59))
+    return day if edge else f"{day} {moment:%H:%M}"
+
+
+def _evidence_line(item: dict[str, Any], tz: tzinfo = timezone.utc) -> str:
     """One fact, observation or chunk as the decision model reads it: its dates, then its text.
 
     Both kinds of date: when it happened and when it was said. "Yesterday" in a chunk is
     read against the second, and a question about an event against the first.
     """
-    start, end, said = item.get("occurred_start"), item.get("occurred_end"), item.get("mentioned_at")
+    start, end, said = (_short_date(item.get(key), tz) for key in ("occurred_start", "occurred_end", "mentioned_at"))
     dates: list[str] = []
     if start:
         dates.append(f"occurred {start}" + (f" to {end}" if end and end != start else ""))
@@ -2019,6 +2164,7 @@ async def _prune_round(
     tool_results: list[Any],
     prune_evidence_fn: Callable[[str, list[str]], Awaitable[list[bool]]],
     reflect_id: str,
+    tz: tzinfo = timezone.utc,
 ) -> list[Any]:
     """Drop the observations, facts and chunks the decision model judges irrelevant.
 
@@ -2040,11 +2186,11 @@ async def _prune_round(
             for item in data.get(key) or []:
                 if isinstance(item, dict) and "id" in item:
                     slots.append((i, key, str(item["id"])))
-                    texts.append(_evidence_line(item))
+                    texts.append(_evidence_line(item, tz))
         for chunk_id, chunk in (data.get("chunks") or {}).items():
             slots.append((i, "chunks", str(chunk_id)))
             texts.append(
-                _evidence_line({**chunk, "text": chunk.get("chunk_text", "")})
+                _evidence_line({**chunk, "text": chunk.get("chunk_text", "")}, tz)
                 if isinstance(chunk, dict)
                 else str(chunk)
             )
@@ -2199,6 +2345,8 @@ async def _rewrite_to_length_budget(
     document: StructuredDocument | None,
     max_tokens: int | None,
     llm_config: "AnyLLMProvider | None",
+    *,
+    question: str,
 ) -> LengthRewrite:
     """Shorten ``answer`` to the caller's visible-length budget, if it overruns.
 
@@ -2209,6 +2357,10 @@ async def _rewrite_to_length_budget(
     the done path only, leaving forced final synthesis with nothing but the prompt
     directive from #3389 onwards, on exactly the long-running questions where
     callers are most exposed (#4156).
+
+    ``question`` is what the answer was written for. Without it the rewrite
+    decided what is "key" from the text alone, and could drop the one detail the
+    caller asked about (#7247).
 
     Cost is bounded by the separate ``reflect_max_completion_tokens`` config
     (uncapped by default), never by ``max_tokens``.
@@ -2224,19 +2376,19 @@ async def _rewrite_to_length_budget(
     if document is not None:
         rewrite_system = (
             "Shorten the user's document so it fits within the requested token budget. "
-            "Preserve the key facts and the document's structure; drop lower-priority detail. "
+            "Keep what answers the question and the document's structure; drop detail the question does not need. "
             'Respond ONLY with JSON: {"sections": [{"heading": "...", "level": 2, '
             '"blocks": ["...", "..."]}]}. A heading carries no "#", and each block is one '
             "paragraph, list, table or code fence."
         )
-        rewrite_user = f"Target budget: {max_tokens} tokens.\n\nDocument to shorten:\n{answer}"
+        rewrite_user = f"Target budget: {max_tokens} tokens.\n\nQuestion:\n{question}\n\nDocument to shorten:\n{answer}"
     else:
         rewrite_system = (
             "Rewrite the user's text so it fits within the requested token budget. "
-            "Preserve the key facts and structure; drop lower-priority detail. "
+            "Keep what answers the question and the text's structure; drop detail the question does not need. "
             "Respond with the rewritten text only, no preamble."
         )
-        rewrite_user = f"Target budget: {max_tokens} tokens.\n\nText to rewrite:\n{answer}"
+        rewrite_user = f"Target budget: {max_tokens} tokens.\n\nQuestion:\n{question}\n\nText to rewrite:\n{answer}"
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": rewrite_system},
@@ -2394,6 +2546,27 @@ def _missing_done_answer(done_call: "LLMToolCall", finish_reason: str | None, as
     return f"the call has no `{field}`: write the full answer in `{field}`, not only `answer_found`"
 
 
+def _closing_done_usable(reply: "LLMToolCallResult", as_document: bool) -> bool:
+    """Whether the closing step's reply names a ``done`` whose payload decodes and holds an answer.
+
+    The same tests ``_finish`` applies before it re-asks; a fallback chain uses it
+    to try its next member first.
+    """
+    done_call = next((tc for tc in reply.tool_calls if _is_done_tool(tc.name)), None)
+    if done_call is None:
+        return False
+    try:
+        _done_arguments(done_call, reply.finish_reason)
+    except DocumentSectionsInvalidError:
+        return False
+    return _missing_done_answer(done_call, reply.finish_reason, as_document) is None
+
+
+#: Upper bound on how many ids one of done's id fields may cite. Grammar-compiling
+#: OpenAI-compatible servers (oMLX, llama.cpp) expand maxItems into the grammar and refuse
+#: large values ("maxItems 983 ... is above 256", #7254); no real answer cites more.
+_MAX_CITED_IDS = 256
+
 #: Which alias prefix each of done's id fields cites (presentation._LISTS).
 _CITED_ID_PREFIXES = {"memory_ids": "f", "observation_ids": "o", "mental_model_ids": "p"}
 
@@ -2429,7 +2602,7 @@ def _with_cited_handles(tools: list[dict[str, Any]], presenter: ToolResultPresen
                     # Emitted like every other maxItems: providers that reject the keyword
                     # (Anthropic) strip it themselves. It used to be gated on
                     # llm_supports_max_items, which #6164 removed.
-                    "maxItems": len(handles),
+                    "maxItems": min(len(handles), _MAX_CITED_IDS),
                 }
                 if field not in required:
                     required.append(field)
@@ -2467,6 +2640,8 @@ async def _process_done_tool(
     response_schema: dict | None = None,
     max_tokens: int | None = None,
     finish_reason: str | None = None,
+    *,
+    query: str,
 ) -> ReflectAgentResult:
     """Process the done tool call and return the result."""
     args = done_call.arguments
@@ -2503,7 +2678,7 @@ async def _process_done_tool(
         )
 
     final_usage = usage
-    rewrite = await _rewrite_to_length_budget(answer, document, max_tokens, llm_config)
+    rewrite = await _rewrite_to_length_budget(answer, document, max_tokens, llm_config, question=query)
     if rewrite.applied:
         document, answer = rewrite.structure, rewrite.markdown
         final_usage = TokenUsageSummary(
